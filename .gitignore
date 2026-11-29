@@ -5,3 +5,11 @@ __pycache__/
 *.sqlite3-shm
 .venv/
 .env
+*.invite-key
+.env.*
+*.pem
+*.key
+*.pfx
+*.p12
+*.db
+*.sqlite
