@@ -163,8 +163,21 @@ class PortalTests(unittest.TestCase):
         self.assertNotIn("Versão 1", material)
         self.assertIn("2 versões", client)
         self.assertEqual(self.post(self.guest, action, client, version=1, decision="approved")[0], 409)
-        self.assertEqual(self.post(self.guest, action, client, version=2, decision="approved")[0], 303)
+        status, confirmation, _ = self.post(self.guest, action, client, version=2,
+                                             decision="approved", feedback="Revisado")
+        self.assertEqual(status, 200)
+        self.assertIn("Confirmar aprovação?", confirmation)
+        self.assertIn("recusar a entrega ou pedir ajustes", confirmation)
+        self.assertIn(f'href="{guest_url}">Voltar sem aprovar', confirmation)
+        self.assertNotIn("Entrega aprovada", self.call(self.guest, guest_url)[1])
+        self.assertNotIn("Revisado", self.call(self.owner, owner_url)[1])
+        final = guest_url + "/aprovar-entrega"
+        self.assertEqual(self.post(self.guest, final, confirmation, version=1)[0], 409)
+        self.assertEqual(self.post(self.guest, final, confirmation, version=2, feedback="Revisado")[0], 303)
+        self.assertEqual(self.post(self.guest, final, confirmation, version=2)[0], 409)
         client = self.call(self.guest, guest_url)[1]
+        self.assertIn("Revisado", client)
+        self.assertNotIn("Pedir ajustes", client)
         for text in ("Entrega aprovada", "Versão 1", "Versão 2", "Trocar a cor", "Cor atualizada"):
             self.assertIn(text, client)
         self.assertNotIn('name="decision"', client)
@@ -259,12 +272,9 @@ class PortalTests(unittest.TestCase):
         self.assertIn("Nota original", self.call(self.owner, owner_url)[1])
         self.assertEqual(self.call(self.guest, f"/revisao/{guest_token}")[0], 404)
         updated = self.call(self.owner, owner_url)[1]
-        self.assertEqual(self.post(self.owner, owner_url + "/destinatario", updated,
-                                   client_email="cliente@example.com")[0], 303)
-        updated = self.call(self.owner, owner_url)[1]
-        new_link = re.search(r'href="(/revisao/[a-f0-9]+)"', updated)[1]
-        self.verify_guest(self.guest, new_link)
-        self.assertIn("Nota original", self.call(self.guest, new_link)[1])
+        self.assertNotIn(f'action="{owner_url}/destinatario"', updated)
+        self.assertNotRegex(updated, r'href="/revisao/[a-f0-9]+"')
+        self.assertIn("Para outro cliente, crie um novo projeto.", updated)
         self.assertNotIn("Importar projetos", self.call(browser, "/")[1])
 
     def test_review_link_is_not_stored_and_survives_restart(self):
@@ -452,9 +462,9 @@ class PortalTests(unittest.TestCase):
         self.assertEqual(len(self.outbox), review.SEND_LIMIT)
         self.assertEqual(self.post(self.guest, guest_url + "/verificar", form, code=code)[0], 303)
 
-    def test_recipient_change_revokes_existing_access(self):
-        owner_url, original = self.send_first()
-        _, panel, _ = self.call(self.owner, owner_url)
+    def test_recipient_change_revokes_existing_access_before_sharing(self):
+        owner_url, original, panel = self.new_project()
+        self.verify_guest(self.guest, original)
         self.assertEqual(self.post(self.owner, owner_url + "/destinatario", panel,
                                    client_email="novo@example.com")[0], 303)
         self.assertEqual(self.call(self.guest, original)[0], 404)
@@ -651,20 +661,48 @@ class PortalTests(unittest.TestCase):
             self.assertIsNone(fresh["owner_accepted"])
             self.assertIsNone(fresh["client_accepted"])
 
-    def test_recipient_change_does_not_reveal_previous_shared_proposal(self):
-        owner_url, guest_url = self.send_first()
-        panel = self.call(self.owner, owner_url)[1]
-        self.post(self.owner, owner_url + "/proposta", panel, scope="Proposta do cliente anterior",
-                  due="2027-03-05", amount="750")
-        panel = self.call(self.owner, owner_url)[1]
-        self.post(self.owner, owner_url + "/proposta-publicar", panel)
-        self.assertIn("Proposta do cliente anterior", self.call(self.guest, guest_url)[1])
-        panel = self.call(self.owner, owner_url)[1]
-        self.post(self.owner, owner_url + "/destinatario", panel, client_email="novo@example.com")
-        _, panel, _ = self.call(self.owner, owner_url)
-        new_link = re.search(r'href="(/revisao/[a-f0-9]+)"', panel)[1]
-        self.verify_guest(self.guest, new_link)
-        self.assertNotIn("Proposta do cliente anterior", self.call(self.guest, new_link)[1])
+    def test_recipient_cannot_change_after_sharing_or_delivery(self):
+        for kind in ("proposal", "delivery"):
+            with self.subTest(kind=kind):
+                owner_url, guest_url, original = self.new_project()
+                if kind == "proposal":
+                    self.post(self.owner, owner_url + "/proposta", original, scope="Termos do projeto",
+                              due="2027-03-05", amount="750")
+                    panel = self.call(self.owner, owner_url)[1]
+                    self.assertEqual(self.post(self.owner, owner_url + "/proposta-publicar", panel)[0], 303)
+                else:
+                    self.assertEqual(self.post(self.owner, owner_url + "/entregar", original,
+                                               link="https://example.com/", note="Primeira versão")[0], 303)
+                self.assertEqual(self.post(self.owner, owner_url + "/destinatario", original,
+                                           client_email="novo@example.com")[0], 409)
+                panel = self.call(self.owner, owner_url)[1]
+                self.assertNotIn(f'action="{owner_url}/destinatario"', panel)
+                guest = self.browser()
+                self.verify_guest(guest, guest_url)
+                self.assertEqual(self.outbox[-1][0], "cliente@example.com")
+                self.assertIn("Termos do projeto" if kind == "proposal" else "Primeira versão",
+                              self.call(guest, guest_url)[1])
+
+    def test_multipart_requires_verified_owner_and_rejects_when_quota_is_full(self):
+        from unittest.mock import patch
+        import delivery_files
+        from test_delivery_files import form, CONTENT_TYPE
+
+        project, _, panel = self.new_project()
+        route = project + "/entregar"
+        headers = {"Content-Type": CONTENT_TYPE}
+        attached = form(("attachment", b"Conteudo", "nota.txt"))
+        visitor = self.browser()
+        self.register(visitor, "observador-upload@example.com")
+        self.assertEqual(self.call(visitor, route, raw=attached, headers=headers)[0], 404)
+        section = panel.split(f'action="{route}"', 1)[1].split("</form>", 1)[0]
+        csrf = re.search(r'name="csrf" value="([a-f0-9]+)"', section)[1]
+        body = form(("csrf", csrf.encode(), None), ("attachment", b"Conteudo", "nota.txt"))
+        with patch.object(delivery_files, "MAX_PROJECT_BYTES", 2):
+            self.assertEqual(self.call(self.owner, route, raw=body, headers=headers)[0], 409)
+        self.assertNotIn("Baixar nota.txt", self.call(self.owner, project)[1])
+        self.assertEqual(self.call(self.owner, route, raw=body, headers=headers)[0], 303)
+        self.assertIn("Baixar nota.txt", self.call(self.owner, project)[1])
 
     def test_cookie_security_flags_match_transport(self):
         browser = self.browser()
@@ -704,6 +742,172 @@ class PortalTests(unittest.TestCase):
     def market_accept(self, browser, url, version):
         view = self.call(browser, url)[1]
         return self.post(browser, url + "/aceitar", view, version=version)
+
+    def test_website_and_demo_video_record_release_on_the_approved_version(self):
+        project, review_url, form = self.new_project()
+        action = project + "/entregar"
+        self.assertIn('name="material_kind"', form)
+        self.assertEqual(self.post(self.owner, action, form,
+                                   material_kind="site", link="https://example.com/site")[0], 400)
+        self.assertEqual(self.post(self.owner, action, form, material_kind="site",
+                                   link="https://example.com/site", release_ref="v1.2.0",
+                                   video_url="http://example.com/video")[0], 400)
+        boundary = "EntregaClaraSite"
+        section = form.split(f'action="{action}"', 1)[1].split("</form>", 1)[0]
+        csrf = re.search(r'name="csrf" value="([a-f0-9]+)"', section)[1]
+        fields = {"csrf": csrf, "material_kind": "site", "link": "https://example.com/site",
+                  "release_ref": "v1.2.0", "video_url": "https://example.com/video", "note": "Sem anexos"}
+        body = "".join(f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'
+                       for k,v in fields.items())
+        body += (f'--{boundary}\r\nContent-Disposition: form-data; name="attachment"; filename=""\r\n'
+                 f'Content-Type: application/octet-stream\r\n\r\n\r\n--{boundary}--\r\n')
+        self.assertEqual(self.call(self.owner, action, raw=body.encode(),
+                                   headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})[0], 303)
+        self.verify_guest(self.guest, review_url)
+        page = self.call(self.guest, review_url)[1]
+        for expected in ("Abrir site", "Assistir ao vídeo demonstrativo", "v1.2.0",
+                         'href="https://example.com/site"', 'href="https://example.com/video"'):
+            self.assertIn(expected, page)
+        status, preview, _ = self.post(self.guest, review_url + "/responder", page, version=1, decision="approved")
+        self.assertEqual(status, 200)
+        self.assertIn("v1.2.0", preview)
+        self.assertIn("não congela esse conteúdo", preview)
+        self.assertEqual(self.post(self.guest, review_url + "/aprovar-entrega", preview, version=1)[0], 303)
+        _, receipt, _ = self.call(self.guest, review_url + "/comprovante?v=1")
+        self.assertIn("Tipo de material: Site", receipt)
+        self.assertIn("Versão informada: v1.2.0", receipt)
+        self.assertNotIn("https://example.com", receipt)
+
+        video_project, _, video_form = self.new_project()
+        self.assertEqual(self.post(self.owner, video_project + "/entregar", video_form,
+                                   material_kind="video", link="https://example.com/demo")[0], 303)
+        self.assertIn("Assistir ao vídeo", self.call(self.owner, video_project)[1])
+
+    def test_inbox_and_review_material_from_notification(self):
+        import hashlib
+        hirer, observer = self.browser(), self.browser()
+        self.register(hirer, "contratante-alerta@example.com")
+        self.register(observer, "observador-alerta@example.com")
+        listing = self.publish_opportunity(hirer, "Projeto com material versionado")
+        negotiation = self.submit_bid(self.owner, listing, "Escopo original")
+        _, inbox, _ = self.call(hirer, "/notificacoes")
+        self.assertIn("Você recebeu uma proposta", inbox)
+        self.assertIn('aria-label="Notificações: 1 não lida"', inbox)
+        self.assertNotIn("Você recebeu uma proposta", self.call(observer, "/notificacoes")[1])
+        action = "/notificacoes/abrir"
+        alert = re.search(r'name="id" value="([0-9]+)"', inbox)[1]
+        status, _, headers = self.post(hirer, action, inbox, id=alert)
+        self.assertEqual((status, headers["Location"]), (303, negotiation))
+        self.assertIn("Lida", self.call(hirer, "/notificacoes")[1])
+        self.assertEqual(self.market_accept(hirer, negotiation, "1")[0], 303)
+        self.assertEqual(self.market_accept(self.owner, negotiation, "1")[0], 303)
+        client = re.search(r'href="(/contratacoes/[a-f0-9]{24})"', self.call(hirer, "/contratacoes")[1])[1]
+        owner = client.replace("/contratacoes/", "/projetos/")
+        owner_page = self.call(self.owner, owner)[1]
+        self.assertIn("Combinado atual", owner_page)
+        self.assertEqual(self.post(self.owner, owner + "/alterar-escopo", owner_page, scope="Inclui revisão extra",
+                                   due="2027-07-01", amount="1200", terms="Nova etapa")[0], 303)
+        self.assertIn("Alteração no combinado para revisar", self.call(hirer, "/notificacoes")[1])
+        cp = self.call(hirer, client)[1]
+        self.assertIn("Escopo original", cp)
+        self.assertEqual(self.post(hirer, client + "/decidir-escopo", cp, version="1", decision="accepted")[0], 303)
+        cp = self.call(hirer, client)[1]
+        self.assertIn("Combinado atual (inclui alteração aceita)", cp)
+        self.assertIn("Escopo original", cp)
+        self.assertIn("Inclui revisão extra", cp)
+        owner_page = self.call(self.owner, owner)[1]
+        self.assertEqual(self.post(self.owner, owner + "/entregar", owner_page, link="https://example.com/")[0], 303)
+        self.assertIn("Nova entrega para revisar", self.call(hirer, "/notificacoes")[1])
+        self.now += 2 * 86400
+        self.assertIn("Revisões próximas", self.call(hirer, "/notificacoes")[1])
+        cp = self.call(hirer, client)[1]
+        self.assertEqual(self.post(hirer, client + "/problema-acesso", cp, version="1")[0], 303)
+        self.assertIn("não conseguiu abrir o material", self.call(self.owner, "/notificacoes")[1])
+        self.assertEqual(self.post(hirer, client + "/responder", cp, version="1", decision="approved")[0], 409)
+        cp = self.call(hirer, client)[1]
+        self.assertNotIn("Revisar aprovação", cp)
+        self.assertIn("Já consigo abrir o material", cp)
+        op = self.call(self.owner, owner)[1]
+        delivery = owner + "/entregar"
+        fragment = op.split(f'action="{delivery}"',1)[1].split("</form>",1)[0]
+        csrf = re.search(r'name="csrf" value="([a-f0-9]+)"', fragment)[1]
+        sample = "Material fixo da versão 2."
+        boundary = "EcIntegrationForm123"
+        body = (f'--{boundary}\r\nContent-Disposition: form-data; name="csrf"\r\n\r\n{csrf}\r\n'
+                f'--{boundary}\r\nContent-Disposition: form-data; name="attachment"; filename="Entrega.txt"\r\n'
+                f'Content-Type: text/plain\r\n\r\n{sample}\r\n--{boundary}--\r\n').encode()
+        self.assertEqual(self.call(self.owner, delivery, raw=body,
+                                   headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})[0], 303)
+        download = client + "/material?v=2"
+        self.assertEqual(self.call(observer, download)[0], 404)
+        status, content, headers = self.call(hirer, download)
+        self.assertEqual((status, content), (200, sample))
+        self.assertIn("attachment;", headers["Content-Disposition"])
+        _, confirmation, _ = self.post(hirer, client + "/responder", self.call(hirer, client)[1],
+                                       version="2", decision="approved")
+        self.assertEqual(self.post(hirer, client + "/aprovar-entrega", confirmation, version="2")[0], 303)
+        receipt = client + "/comprovante?v=2"
+        self.assertEqual(self.call(observer, receipt)[0], 404)
+        status, content, _ = self.call(hirer, receipt)
+        self.assertEqual(status, 200)
+        self.assertIn(hashlib.sha256(sample.encode()).hexdigest(), content)
+        self.assertIn("Versão da entrega: 2", content)
+        self.assertIn("Substituída", self.call(hirer, client)[1])
+        self.assertIn("A entrega foi aprovada", self.call(self.owner, "/notificacoes")[1])
+
+    def test_private_contract_has_explicit_separate_confirmations(self):
+        import hashlib
+        hirer, observer = self.browser(), self.browser()
+        self.register(hirer, "contrato-cliente@example.com")
+        self.register(observer, "contrato-observador@example.com")
+        self.assertIn("não é fiador", self.call(self.browser(), "/como-funciona")[1])
+        listing = self.publish_opportunity(hirer)
+        negotiation = self.submit_bid(self.owner, listing, "Escopo negociado")
+        self.assertEqual(self.market_accept(hirer, negotiation, "1")[0], 303)
+        self.assertEqual(self.market_accept(self.owner, negotiation, "1")[0], 303)
+        client = re.search(r'href="(/contratacoes/[a-f0-9]{24})"', self.call(hirer, "/contratacoes")[1])[1]
+        owner = client.replace("/contratacoes/", "/projetos/")
+        self.assertEqual(self.call(hirer, client + "/contrato")[0], 404)
+        self.app.agreement_demo = True
+        self.assertEqual(self.call(observer, client + "/contrato")[0], 404)
+        draft = self.call(self.owner, owner + "/contrato")[1]
+        self.assertIn("Escopo negociado", draft)
+        self.assertIn("sem afastar as responsabilidades legais", draft)
+        fields = dict(object="Criar página e documentar a publicação.", milestones="Uma etapa com página e formulário funcionando.",
+                      review="Três dias úteis após acesso. Uma rodada.", payment="R$ 980,00 no marco, fora da plataforma.",
+                      handover="Repositório e domínio do contratante. Sem suporte mensal.",
+                      disputes="Aviso por escrito e acerto proporcional conforme o trabalho.")
+        self.assertEqual(self.post(self.owner, owner+"/contrato-publicar", draft, **fields)[0], 303)
+        doc1 = self.call(hirer, client+"/contrato")[1]
+        digest1 = re.search(r'name="sha256" value="([a-f0-9]{64})"', doc1)[1]
+        self.assertIn("Minuta do contrato disponível", self.call(hirer, "/notificacoes")[1])
+        self.assertIn("Freelancer: Pendente", doc1)
+        self.assertEqual(self.post(hirer, client+"/contrato-confirmar", doc1, version=1, sha256=digest1)[0], 400)
+        self.assertEqual(self.post(hirer, client+"/contrato-confirmar", doc1, version=1, sha256=digest1, ack="sim")[0], 303)
+        self.assertIn("Freelancer: Pendente", self.call(hirer, client+"/contrato")[1])
+        draft = self.call(self.owner, owner+"/contrato")[1]
+        fields["review"] = "Quatro dias úteis após acesso. Duas rodadas."
+        self.assertEqual(self.post(self.owner, owner+"/contrato-publicar", draft, **fields)[0], 303)
+        self.assertEqual(self.post(hirer, client+"/contrato-confirmar", doc1, version=1, sha256=digest1, ack="sim")[0], 409)
+        doc2 = self.call(hirer, client+"/contrato")[1]
+        digest2 = re.search(r'name="sha256" value="([a-f0-9]{64})"', doc2)[1]
+        self.assertNotEqual(digest1,digest2)
+        self.assertIn("Contratante: Pendente", doc2)
+        owner_doc = self.call(self.owner, owner+"/contrato")[1]
+        self.assertEqual(self.post(self.owner, owner+"/contrato-confirmar", owner_doc, version=2,
+                                   sha256=digest2, ack="sim")[0], 303)
+        self.assertEqual(self.post(hirer, client+"/contrato-confirmar", doc2, version=2, sha256=digest2, ack="sim")[0], 303)
+        self.assertIn("Confirmada pelas duas partes", self.call(hirer, client+"/contrato")[1])
+        self.assertIn("Arquivada", self.call(hirer, client+"/contrato?v=1")[1])
+        self.assertEqual(self.call(observer, client+"/contrato-baixar?v=2")[0], 404)
+        status, export, headers = self.call(hirer, client+"/contrato-baixar?v=2")
+        self.assertEqual(status, 200)
+        self.assertIn("attachment;", headers["Content-Disposition"])
+        self.assertIn("não é fiador", export)
+        exact_body = export.split("\n\n",1)[1]
+        self.assertEqual(hashlib.sha256(exact_body.encode()).hexdigest(), digest2)
+        self.assertNotIn("Substituir a minuta pendente", self.call(self.owner, owner+"/contrato")[1])
+        self.assertNotIn("Entrega aprovada", self.call(hirer, client)[1])
 
     def test_market_separates_feed_bids_and_projects(self):
         hirer, other, visitor = self.browser(), self.browser(), self.browser()
@@ -749,8 +953,12 @@ class PortalTests(unittest.TestCase):
         self.assertEqual(self.post(self.owner, seller_url + "/entregar", seller_form,
                                    link="https://example.com/entrega", note="Entrega de teste")[0], 303)
         buyer_form = self.call(hirer, buyer_url)[1]
-        self.assertEqual(self.post(hirer, buyer_url + "/responder", buyer_form, version="1",
-                                   decision="approved")[0], 303)
+        status, confirmation, _ = self.post(hirer, buyer_url + "/responder", buyer_form,
+                                             version="1", decision="approved")
+        self.assertEqual(status, 200)
+        self.assertIn("desfazer a aprovação", confirmation)
+        self.assertIn("Pedir ajustes", self.call(hirer, buyer_url)[1])
+        self.assertEqual(self.post(hirer, buyer_url + "/aprovar-entrega", confirmation, version="1")[0], 303)
         self.assertIn("Entrega aprovada", self.call(hirer, buyer_url)[1])
         restored = copy_database(self.file, self.file.with_name("restored.sqlite3"))
         with closing(sqlite3.connect(restored)) as db:

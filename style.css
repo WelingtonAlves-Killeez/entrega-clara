@@ -171,10 +171,18 @@ header{position:relative;z-index:2;box-shadow:0 3px 14px #10182108}
 .logo{width:2.1rem;height:2.1rem;border-radius:.67rem;background:linear-gradient(145deg,#244b57,#122338);box-shadow:inset 0 0 0 1px #ffffff28}
 .nav-icon{flex:none;width:1.12rem;height:1.12rem}
 .logo .nav-icon{width:1.35rem;height:1.35rem}
-.workspace-bar{display:grid;grid-template-columns:auto 1fr auto;column-gap:1.25rem}
+.workspace-bar{
+  display:grid;grid-template-columns:auto minmax(0,1fr) auto;
+  grid-template-areas:"brand navigation actions" ". controls controls";
+  gap:.3rem .8rem;padding-block:.45rem;
+}
+.workspace-bar>a{grid-area:brand;min-width:0}
+.workspace-bar .logo{flex:none}
 .workspace-nav,.workspace-actions{display:flex;align-items:center;gap:.25rem}
-.workspace-nav{justify-self:center}
-.workspace-actions{gap:.55rem}
+.workspace-nav{
+  grid-area:navigation;justify-self:stretch;justify-content:center;flex-wrap:wrap;min-width:0;
+}
+.workspace-actions{grid-area:actions;justify-self:end;gap:.55rem;min-width:0}
 .workspace-nav a,.nav-create,.workspace-account summary,.account-panel a,.account-panel button{
   display:flex;align-items:center;justify-content:center;gap:.43rem;min-height:2.75rem;
   padding:.45rem .62rem;border-radius:.55rem;font-size:.86rem;font-weight:675;
@@ -202,13 +210,17 @@ header{position:relative;z-index:2;box-shadow:0 3px 14px #10182108}
 .session-nav{margin:.25rem 0 0;padding-top:.25rem;border-top:1px solid var(--border)}
 .account-panel button{width:100%;border:0;background:none}
 @media(max-width:61rem){
-  .workspace-bar{grid-template-columns:minmax(0,1fr) auto;gap:0 .55rem;padding-top:.55rem}
-  .workspace-actions{grid-column:2;grid-row:1}
-  .workspace-nav{
-    grid-column:1/-1;grid-row:2;justify-self:stretch;display:grid;
-    grid-template-columns:.8fr 1.2fr 1fr 1.05fr;
-    margin-top:.55rem;padding:.4rem 0;border-top:1px solid var(--border);
+  .workspace-bar{
+    grid-template-columns:minmax(0,1fr) auto;
+    grid-template-areas:"brand actions" "navigation navigation" "controls controls";
+    gap:.4rem .55rem;
   }
+  .workspace-nav{
+    display:grid;grid-template-columns:minmax(0,.8fr) minmax(0,1.2fr) minmax(0,1fr) minmax(0,1.15fr);
+    padding:.4rem 0;border-top:1px solid var(--border);
+  }
+  .workspace-nav a{text-align:center;min-width:0}
+  .workspace-nav a span{min-width:0;overflow-wrap:anywhere}
 }
 @media(max-width:36rem){
   .workspace-nav{gap:.15rem}
@@ -401,7 +413,7 @@ body:has(.auth-layout) .logo{background:linear-gradient(145deg,#5b6bef,#2a3eb2);
 .usage-option input[type=radio]{width:1rem;height:1rem;flex:none;accent-color:var(--accent)}
 .usage-option small{font-weight:400}
 /* Shared top controls keep theme and work mode side by side. */
-.workspace-controls{display:flex;align-items:center;justify-self:end;gap:.45rem}
+.workspace-controls{grid-area:controls;display:flex;align-items:center;justify-self:end;gap:.45rem;min-width:0}
 .theme-switch{
   display:flex;gap:.15rem;margin:0;padding:.2rem;border:1px solid var(--border);
   border-radius:.7rem;background:var(--paper)
@@ -412,17 +424,15 @@ body:has(.auth-layout) .logo{background:linear-gradient(145deg,#5b6bef,#2a3eb2);
 }
 .theme-switch button:hover{background:var(--soft);color:var(--green)}
 .theme-switch button[aria-pressed=true]{background:var(--accent);color:var(--on-accent)}
-@media(min-width:79.01rem){
-  .workspace .bar{width:min(84rem,calc(100% - 3rem))}
-  .workspace-bar{grid-template-columns:auto minmax(0,1fr) auto auto;column-gap:.6rem}
-  .workspace-bar .workspace-actions{grid-column:4;grid-row:1}
-  .workspace-controls{grid-column:3;grid-row:1}
-}
-@media(max-width:79rem){
-  .workspace-controls{grid-column:1/-1;padding-bottom:.45rem}
+@media(min-width:90rem){
+  .workspace .bar{width:min(86rem,calc(100% - 3rem))}
+  .workspace-bar{
+    grid-template-columns:auto minmax(0,1fr) auto auto;
+    grid-template-areas:"brand navigation controls actions";column-gap:.65rem;
+  }
 }
 @media(max-width:61rem){
-  .workspace-controls{grid-row:3;justify-self:stretch;justify-content:flex-end}
+  .workspace-controls{justify-self:stretch;justify-content:flex-end}
   .workspace-controls .workspace-mode:first-child{margin-right:auto}
   .workspace-controls .workspace-mode:has(.mode-selector){flex:1;min-width:0}
   .workspace-mode .mode-selector button{flex:1}
@@ -446,3 +456,13 @@ body:has(.auth-layout) .logo{background:linear-gradient(145deg,#5b6bef,#2a3eb2);
     }
   }
 }
+
+/* Private inbox and next actions */
+.workspace-bell{display:inline-flex;align-items:center;justify-content:center;gap:.3rem;min-width:2.75rem;min-height:2.75rem;padding:.25rem;border:1px solid var(--border);border-radius:.65rem;color:var(--ink);text-decoration:none}
+.workspace-bell:hover,.workspace-bell[aria-current]{background:var(--soft)}
+.bell-count{min-width:1.2rem;padding:0 .22rem;border-radius:1rem;background:var(--accent);color:var(--on-accent);font-size:.72rem;text-align:center}
+.notification-list{margin-top:1rem}.notification-list .version{display:flex;flex-wrap:wrap;gap:.65rem;justify-content:space-between;align-items:center}.notification-list .version small{display:block}.notification-list form{margin:0}
+@media(max-width:26rem){.notification-list .version form{width:100%}}
+@media(max-width:22.5rem){.workspace-actions .nav-create span,.workspace-account summary span{display:none}.workspace-actions .nav-create,.workspace-account summary{min-width:2.5rem}}
+footer .shell{flex-wrap:wrap;gap:.65rem}footer a{color:inherit}
+.contract-check{display:flex;align-items:flex-start;gap:.65rem}.contract-check input[type=checkbox]{width:1.2rem;min-height:auto;margin:.15rem 0 0;flex:none}

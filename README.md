@@ -45,6 +45,12 @@ Para continuar um projeto criado antes do login, use o mesmo banco SQLite e entr
 - `style.css`: interface responsiva, sem dependências de frontend.
 - `test_portal.py`: testes por HTTP com banco temporário, incluindo o fluxo de aprovação e a expiração de links.
 
+### Entregas em homologação
+
+O freelancer pode enviar site HTTPS com referência de versão, vídeo por link ou um anexo privado (PDF, PNG, JPEG ou TXT, até 5 MiB). Os anexos têm cotas de homologação e não passam por antivírus. O contratante recebe notificações no site, pode registrar problemas de acesso, pedir ajustes e aprovar a versão em duas etapas. A aprovação gera um comprovante de revisão, não um recibo de pagamento.
+
+Use `--contratos-demo` apenas com contas fictícias `@example.com` para testar a minuta e as duas confirmações em separado. Contratos ficam desabilitados por padrão. Veja o [roteiro de segurança](docs/SEGURANCA.md) e a [descrição das notificações e entregas](docs/REVISAO-E-NOTIFICACOES.md).
+
 ## Testes
 
 `py -3 -m unittest discover -v`

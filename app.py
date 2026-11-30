@@ -11,19 +11,28 @@ from socketserver import ThreadingMixIn
 import sqlite3
 import ssl
 import time
+from threading import BoundedSemaphore
 from urllib.parse import parse_qs, urlsplit
 from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
 
+import agreements
+import agreement_views
 import auth
 import identity
 import invites
 import marketplace
+import notifications
+import delivery_files
+import scope_changes
 import review
 from mail_delivery import smtp_sender
 from auth import digest, token
 
 BASE = Path(__file__).resolve().parent
 WEEK = 7 * 86400
+REVIEW_WINDOW = 3 * 86400
+CONTRACT_OPS = {"contrato", "contrato-publicar", "contrato-confirmar", "contrato-baixar"}
+MATERIAL_KINDS = {"site": "Site", "video": "Vídeo demonstrativo", "file": "Arquivo", "link": "Link externo"}
 STATES = {"draft": "Sem entrega", "waiting": "Aguardando revisão",
           "changes": "Ajustes solicitados", "approved": "Aprovado"}
 SCHEMA = """
@@ -40,6 +49,18 @@ CREATE TABLE IF NOT EXISTS deliveries (
     feedback TEXT NOT NULL DEFAULT '', sent INTEGER NOT NULL, reviewed INTEGER,
     PRIMARY KEY(project, version)
 );
+CREATE TABLE IF NOT EXISTS delivery_material (
+    project TEXT NOT NULL, version INTEGER NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('site','video','file','link')),
+    release_ref TEXT NOT NULL, video_url TEXT NOT NULL,
+    PRIMARY KEY(project, version),
+    FOREIGN KEY(project, version) REFERENCES deliveries(project, version)
+);
+CREATE TABLE IF NOT EXISTS delivery_approvals (
+    project TEXT NOT NULL, version INTEGER NOT NULL, reviewer TEXT NOT NULL,
+    PRIMARY KEY(project, version),
+    FOREIGN KEY(project, version) REFERENCES deliveries(project, version)
+);
 CREATE TABLE IF NOT EXISTS proposals (
     project TEXT PRIMARY KEY REFERENCES projects(id), scope TEXT NOT NULL,
     due TEXT NOT NULL, cents INTEGER NOT NULL, terms TEXT NOT NULL,
@@ -53,11 +74,11 @@ CREATE TABLE IF NOT EXISTS proposal_versions (
 );
 """
 LOCAL_HOST = re.compile(r"(?:127[.]0[.]0[.]1|localhost)(?::[0-9]{1,5})?", re.ASCII)
-PROJECT_ROUTE = re.compile(r"/projetos/([a-f0-9]{24})(?:/(entregar|renovar|destinatario|proposta|proposta-publicar|proposta-aceitar))?")
-GUEST_ROUTE = re.compile(r"/revisao/([a-f0-9]{64})(?:/(responder|codigo|verificar|aceitar-proposta|vincular))?")
+PROJECT_ROUTE = re.compile(r"/projetos/([a-f0-9]{24})(?:/(entregar|renovar|destinatario|proposta|proposta-publicar|proposta-aceitar|material|comprovante|alterar-escopo|decidir-escopo|contrato|contrato-publicar|contrato-confirmar|contrato-baixar))?")
+GUEST_ROUTE = re.compile(r"/revisao/([a-f0-9]{64})(?:/(responder|aprovar-entrega|codigo|verificar|aceitar-proposta|vincular|material|comprovante|problema-acesso|acesso-resolvido))?")
 
 
-CLIENT_ROUTE = re.compile(r"/contratacoes/([a-f0-9]{24})(?:/(responder|aceitar-proposta))?")
+CLIENT_ROUTE = re.compile(r"/contratacoes/([a-f0-9]{24})(?:/(responder|aprovar-entrega|aceitar-proposta|material|comprovante|problema-acesso|acesso-resolvido|alterar-escopo|decidir-escopo|contrato|contrato-publicar|contrato-confirmar|contrato-baixar))?")
 
 
 def e(value):
@@ -100,6 +121,7 @@ ICONS = {
     "talk": '<path d="M20 11.5a7.5 7.5 0 0 1-7.5 7.5H5l1.7-3.4A7.5 7.5 0 1 1 20 11.5Z"/><path d="M9 11.5h7m-7 3h4"/>',
     "hire": '<path d="M7 3h7l4 4v14H6V3h1Zm7 0v5h4m-9 5h6m-6 4h6"/>',
     "plus": '<path d="M12 5v14M5 12h14"/>',
+    "bell": '<path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9m-8 12a2 2 0 0 0 4 0"/>',
     "account": '<circle cx="12" cy="8" r="3"/><path d="M5 21v-2a7 7 0 0 1 14 0v2"/>',
     "chevron": '<path d="m7 10 5 5 5-5"/>',
     "sun": '<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19m0-14-1.5 1.5m-11 11L5 19"/>',
@@ -125,14 +147,14 @@ def nav_section(path):
         return "/conta"
     if section in {"/", "/projetos"}:
         return "/"
-    if section in {"/oportunidades", "/negociacoes", "/contratacoes"}:
+    if section in {"/oportunidades", "/negociacoes", "/contratacoes", "/notificacoes"}:
         return section
     return None
 
 
 def theme_return(path):
     if path in {"/", "/criar", "/projetos/novo", "/contratacoes", "/conta", "/modo", "/aparencia",
-                "/oportunidades", "/oportunidades/nova", "/oportunidades/minhas", "/negociacoes"}:
+                "/oportunidades", "/oportunidades/nova", "/oportunidades/minhas", "/negociacoes", "/notificacoes"}:
         return path
     if re.fullmatch(r"/(?:projetos|contratacoes|oportunidades|negociacoes)/[a-f0-9]{24}", path):
         return path
@@ -150,7 +172,12 @@ def theme_switch(session, theme, path):
             f' value="{e(theme_return(path))}">{items}</form>')
 
 
-def workspace_nav(session, usage, mode, theme, path, *, show_switch):
+def workspace_nav(session, usage, mode, theme, path, *, show_switch, unread=0):
+    count = f'<span class="bell-count">{min(unread, 99)}{("+" if unread > 99 else "")}</span>' if unread else ""
+    accessible = ("Notificações: 1 não lida" if unread == 1 else
+                  f"Notificações: {unread} não lidas" if unread else "Notificações")
+    bell = (f'<a class="workspace-bell" href="/notificacoes" data-nav="/notificacoes"'
+            f' aria-label="{accessible}" title="Notificações">{icon("bell")}{count}</a>')
     links = (
         ("/", "Início", "home"), ("/oportunidades", "Oportunidades", "work"),
         ("/negociacoes", "Negociações", "talk"), ("/contratacoes", "Contratações", "hire"),
@@ -164,9 +191,9 @@ def workspace_nav(session, usage, mode, theme, path, *, show_switch):
         switch = f'<div class="workspace-mode"><span class="mode-label">Modo {identity.MODES[usage]}</span></div>'
     return f"""<nav class="workspace-nav" aria-label="Menu principal">{items}</nav>
 <div class="workspace-actions">
-<a class="nav-create" href="/criar" data-nav="/criar">{icon("plus")}Criar novo</a>
-<details class="workspace-account">
-<summary data-nav="/conta">{icon("account")}<span>Conta</span>{icon("chevron")}</summary>
+<a class="nav-create" href="/criar" aria-label="Criar novo" data-nav="/criar">{icon("plus")}<span>Criar novo</span></a>
+{bell}<details class="workspace-account">
+<summary aria-label="Conta" data-nav="/conta">{icon("account")}<span>Conta</span>{icon("chevron")}</summary>
 <div class="account-panel">
 <a href="/conta">{icon("account")}Minha conta</a>
 <a href="/aparencia">{icon("theme")}Mais opções de tema</a>
@@ -216,7 +243,8 @@ def page(title, body, *, guest=False, session=None):
 <body{body_class}><a class="skip" href="#conteudo">Ir para o conteúdo</a>
 <header><div class="{bar}">{brand}{nav}</div></header>
 <main id="conteudo" class="shell">{body}</main>
-<footer><div class="shell"><span>Entrega Clara</span><span>Demonstração local · Apenas dados fictícios</span></div></footer>
+<footer><div class="shell"><span>Entrega Clara</span><a href="/como-funciona">Papel da plataforma</a>
+<span>Demonstração · Apenas dados fictícios</span></div></footer>
 </body></html>"""
 
 
@@ -240,22 +268,54 @@ def proposal_values(fields):
     return (scope, due, cents, terms) if cents > 0 else None
 
 
-def delivery_link(row, text="Abrir entrega", *, primary=False):
+def recipient_has_history(db, project):
+    return bool(db.execute("""
+        SELECT EXISTS(SELECT 1 FROM deliveries WHERE project=?)
+            OR EXISTS(SELECT 1 FROM proposal_versions WHERE project=?)
+    """, (project, project)).fetchone()[0])
+
+
+def is_https_link(value):
+    if not value or len(value) > 1500 or any(ch.isspace() or ord(ch) < 32 for ch in value) or "\\" in value:
+        return False
+    try:
+        url = urlsplit(value)
+        return url.scheme == "https" and bool(url.hostname) and url.username is None and url.password is None
+    except ValueError:
+        return False
+
+
+def delivery_link(row, text="Abrir entrega", *, primary=False, base=""):
     style = "button-link" if primary else "file-link"
-    return (f'<a class="{style}" href="{e(row["link"])}" target="_blank"'
-            f' rel="noopener noreferrer">{text} <span aria-hidden="true">↗</span></a>')
+    if row["file_name"]:
+        return (f'<a class="{style}" href="{base}/material?v={row["version"]}">Baixar {e(row["file_name"])}</a>'
+                '<p class="muted">Arquivo preservado nesta versão.</p>')
+    caption = {"site": "Abrir site", "video": "Assistir ao vídeo"}.get(row["material_kind"], text)
+    main = (f'<a class="{style}" href="{e(row["link"])}" target="_blank"'
+            f' rel="noopener noreferrer">{caption} <span aria-hidden="true">↗</span></a>')
+    if row["video_url"]:
+        main += (f' <a class="file-link" href="{e(row["video_url"])}" target="_blank" rel="noopener noreferrer">'
+                 "Assistir ao vídeo demonstrativo</a>")
+    return main
 
 
-def current_delivery(row):
+def delivery_reference(row):
+    return (f'<p class="muted">Versão informada: <strong>{e(row["release_ref"])}</strong></p>'
+            if row["release_ref"] else "")
+
+
+def current_delivery(row, base):
     note = f'<p class="pre">{e(row["note"])}</p>' if row["note"] else ""
     return f"""<section class="panel current-delivery" aria-labelledby="current-delivery">
 <p class="eyebrow">Material mais recente</p>
 <h2 id="current-delivery">Versão {row["version"]}</h2>
 <p class="delivery-date">Enviada em {stamp(row["sent"])}</p>
-{note}{delivery_link(row, "Abrir material em nova aba", primary=True)}</section>"""
+{note}{delivery_reference(row)}{delivery_link(row, "Abrir material em nova aba", primary=True, base=base)}
+{'' if row["file_name"] else '<p class="muted">Link externo: o Entrega Clara não congela seu conteúdo nem controla as permissões.</p>'}
+</section>"""
 
 
-def history(rows):
+def history(rows, base):
     if not rows:
         return '<p class="empty">A primeira versão e as próximas decisões aparecem aqui.</p>'
     items = []
@@ -265,14 +325,25 @@ def history(rows):
         if row["reviewed"] is not None:
             comment = f'<p class="pre">{e(row["feedback"])}</p>' if row["feedback"] else ""
             review = f'<div class="review"><small>Resposta · {stamp(row["reviewed"])}</small>{comment}</div>'
+        access = ""
+        if row["access_reported"] is not None:
+            status = "resolvido" if row["access_resolved"] is not None else "pendente"
+            access = f'<p class="muted">Problema de acesso registrado em {stamp(row["access_reported"])} ({status}).</p>'
+        receipt = (f'<a class="file-link" href="{base}/comprovante?v={row["version"]}">Baixar comprovante</a>'
+                   if row["stage"] == "approved" else "")
+        status_badge = ('<span class="badge">Substituída</span>'
+                        if row["version"] != rows[0]["version"] and row["stage"] == "waiting"
+                        else badge(row["stage"]))
         items.append(f"""<li class="version"><div class="version-head"><div><strong>Versão {row["version"]}</strong>
-<small>Enviada em {stamp(row["sent"])}</small></div>{badge(row["stage"])}</div>
-{note}{delivery_link(row)}{review}</li>""")
+<small>Enviada em {stamp(row["sent"])}</small></div>{status_badge}</div>
+{note}{delivery_reference(row)}{delivery_link(row, base=base)}{access}{review}{receipt}</li>""")
     return '<ol class="versions">' + "".join(items) + "</ol>"
 
 
 class App:
-    def __init__(self, dbfile, *, clock=time.time, send_code=None):
+    def __init__(self, dbfile, *, clock=time.time, send_code=None, agreement_demo=False):
+        self.agreement_demo = agreement_demo
+        self.upload_slots = BoundedSemaphore(2)
         self.dbfile = dbfile
         self.clock = clock
         self.send_code = send_code
@@ -280,7 +351,8 @@ class App:
         self.invite_key = invites.load_key(dbfile)
         with self.db() as db:
             db.execute("PRAGMA journal_mode=WAL")
-            db.executescript(SCHEMA + auth.SCHEMA + review.SCHEMA + identity.SCHEMA + marketplace.SCHEMA)
+            db.executescript(SCHEMA + auth.SCHEMA + review.SCHEMA + identity.SCHEMA + marketplace.SCHEMA
+                             + notifications.SCHEMA + delivery_files.SCHEMA + scope_changes.SCHEMA + agreements.SCHEMA)
             db.execute("BEGIN IMMEDIATE")
             columns = {row["name"] for row in db.execute("PRAGMA table_info(projects)")}
             if "token" in columns and "invite_seed" not in columns:
@@ -309,13 +381,14 @@ class App:
                                               f'<html lang="pt-BR" data-theme="{theme}">', 1)
                 if "<!--workspace-nav-->" in content and account:
                     content = content.replace("<!--workspace-nav-->",
-                        workspace_nav(session, usage, mode, theme, path, show_switch=confirmed and path != "/modo"), 1)
+                        workspace_nav(session, usage, mode, theme, path,
+                                      show_switch=confirmed and path != "/modo", unread=unread), 1)
                 section = nav_section(path)
                 if section:
                     current = "page" if path == section and section != "/conta" else "location"
                     marker = f'data-nav="{section}"'
                     content = content.replace(marker, f'{marker} aria-current="{current}"', 1)
-            body = content.encode("utf-8")
+            body = content if isinstance(content, bytes) else content.encode("utf-8")
             start(status, [
                 ("Content-Type", content_type), ("Content-Length", str(len(body))),
                 ("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff"),
@@ -355,6 +428,7 @@ class App:
         account = None
         secure = scheme == "https"
         confirmed = False
+        unread = 0
         usage, mode = "both", None
         if session:
             with self.db() as db:
@@ -362,6 +436,8 @@ class App:
                 if account:
                     confirmed = bool(db.execute("SELECT 1 FROM confirmed_accounts WHERE account_id=?",
                                                 (account["id"],)).fetchone())
+                    if confirmed:
+                        unread = notifications.unread(db, account["id"])
                     usage, last_mode = identity.workspace(db, account["id"])
                     mode = last_mode if usage == "both" else usage
         owner = account["id"] if account else None
@@ -379,7 +455,15 @@ class App:
             content = self.recovery_view(form_token) if path == "/recuperar" else self.account_view(path, form_token)
             return respond("200 OK", content, headers)
 
+        if path == "/como-funciona" and method == "GET":
+            return respond("200 OK", page("Papel da plataforma", f"""<section class="hero compact">
+<h1>Papel da plataforma</h1><p>O Entrega Clara facilita o contato e organiza os registros do projeto.</p></section>
+<section class="panel"><h2>O que cabe a cada parte</h2><p>{e(agreement_views.PLATFORM)}</p>
+<p>O aceite dos termos é distinto da aprovação de uma entrega. Nesta demonstração não há assinatura formal,
+recebimento, custódia, estorno ou liberação de dinheiro.</p></section>""", session=session if owner else None))
+
         fields = {}
+        upload = None
         if method == "POST":
             origin = env.get("HTTP_ORIGIN")
             fetch_site = env.get("HTTP_SEC_FETCH_SITE")
@@ -399,19 +483,48 @@ class App:
                 return error("403 Forbidden", "Sessão necessária", "Abra a página novamente.", guest=bool(guest))
             try:
                 length = int(env.get("CONTENT_LENGTH") or "0")
-                limit = 80_000 if market_path or (owner_path and owner_path[2] == "proposta") else 16_000
-                if not 0 < length <= limit or env.get("CONTENT_TYPE", "").split(";")[0] != "application/x-www-form-urlencoded":
+                content_type = env.get("CONTENT_TYPE", "")
+                kind = content_type.split(";", 1)[0].lower()
+                multipart = bool(owner_path and owner_path[2] == "entregar" and kind == "multipart/form-data")
+                wide = market_path or (owner_path and owner_path[2] in {"proposta", "alterar-escopo"}) or (
+                    client_path and client_path[2] == "alterar-escopo")
+                contract_form = (owner_path or client_path) and (owner_path or client_path)[2] == "contrato-publicar"
+                limit = delivery_files.MAX_BODY_BYTES if multipart else 150_000 if contract_form else 80_000 if wide else 16_000
+                if not 0 < length <= limit or (not multipart and kind != "application/x-www-form-urlencoded"):
                     raise ValueError
-                body = env["wsgi.input"].read(length)
-                if len(body) != length:
-                    raise ValueError
-                form = parse_qs(body.decode("utf-8"), keep_blank_values=True,
-                                errors="strict", max_num_fields=8)
-                if any(len(v) != 1 for v in form.values()):
-                    raise ValueError
-                fields = {k: v[0] if k == "password" else v[0].strip() for k, v in form.items()}
+                if multipart:
+                    # Don't read large bodies from unverified accounts or unrelated users.
+                    with self.db() as db:
+                        permitted = confirmed and db.execute(
+                            "SELECT 1 FROM projects WHERE id=? AND owner=?", (owner_path[1], owner)
+                        ).fetchone()
+                    if not permitted:
+                        return error("404 Not Found", "Projeto não encontrado",
+                                     "Entre na conta responsável por este projeto.")
+                    if not self.upload_slots.acquire(blocking=False):
+                        return respond("503 Service Unavailable",
+                                       page("Envios ocupados", "<h1>Envios ocupados</h1><p>Tente novamente em alguns segundos.</p>"),
+                                       [("Retry-After", "5")])
+                    try:
+                        body = env["wsgi.input"].read(length)
+                        if len(body) != length:
+                            raise ValueError
+                        fields, upload = delivery_files.parse_multipart(content_type, body)
+                    finally:
+                        self.upload_slots.release()
+                else:
+                    body = env["wsgi.input"].read(length)
+                    if len(body) != length:
+                        raise ValueError
+                    form = parse_qs(body.decode("utf-8"), keep_blank_values=True,
+                                    errors="strict", max_num_fields=8)
+                    if any(len(v) != 1 for v in form.values()):
+                        raise ValueError
+                    fields = {k: v[0] if k == "password" else v[0].strip() for k, v in form.items()}
                 if not hmac.compare_digest(fields.pop("csrf", "").encode(), form_key(credential, path).encode()):
                     return error("403 Forbidden", "Formulário inválido", "Volte à página e recarregue antes de tentar.", guest=bool(guest))
+            except delivery_files.UploadError as exc:
+                return error("400 Bad Request", "Confira o arquivo", str(exc))
             except ValueError:
                 return error("400 Bad Request", "Não foi possível ler o formulário", "Volte e confira os dados.", guest=bool(guest))
         elif method != "GET":
@@ -542,13 +655,36 @@ class App:
             if method == "GET":
                 return respond("200 OK", self.appearance(session, theme))
 
-        account_area = market_path or client_path or path in {"/contratacoes", "/criar", "/projetos/novo", "/modo"}
+        inbox_area = path in {"/notificacoes", "/notificacoes/abrir", "/notificacoes/ler-todas"}
+        account_area = inbox_area or market_path or client_path or path in {"/contratacoes", "/criar", "/projetos/novo", "/modo"}
         if account_area and not owner:
             return redirect("/entrar")
         if owner and not confirmed and not guest and (path == "/" or path.startswith("/projetos") or account_area):
             if method == "GET":
                 return redirect("/conta")
             return error("403 Forbidden", "Confirme o e-mail da conta", "Abra Minha conta para confirmar seu e-mail.")
+
+        if inbox_area:
+            if method == "POST" and path != "/notificacoes":
+                with self.db() as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    if not auth.session_account(db, session, now):
+                        return redirect("/entrar")
+                    if path == "/notificacoes/ler-todas":
+                        notifications.clear(db, owner, now)
+                        return redirect("/notificacoes")
+                    alert_id = fields.get("id", "")
+                    destination = notifications.open_item(db, owner, int(alert_id), now) if re.fullmatch(
+                        r"[0-9]{1,18}", alert_id) else None
+                    if destination:
+                        return redirect(destination)
+                    return error("404 Not Found", "Notificação não encontrada", "Volte às notificações.")
+            if method == "GET" and path == "/notificacoes":
+                with self.db() as db:
+                    inbox = notifications.items(db, owner)
+                    reminders = notifications.approaching_review(db, owner, now)
+                return respond("200 OK", self.inbox_view(session, inbox, reminders))
+            return error("405 Method Not Allowed", "Operação não disponível", "Volte às notificações.")
 
         if path == "/modo":
             if method == "GET":
@@ -716,14 +852,32 @@ class App:
                         return error("400 Bad Request", "Confira o e-mail do cliente", "Informe um endereço válido.")
                     if email == account["email"]:
                         return error("400 Bad Request", "Use o e-mail do cliente", "O freelancer e o cliente precisam ser partes distintas.")
-                    if email != project["client_email"] and holder:
-                        return error("409 Conflict", "O cliente já está vinculado", "Crie um novo projeto para um cliente diferente.")
                     if email != project["client_email"]:
+                        if holder or recipient_has_history(db, pid):
+                            return error("409 Conflict", "Destinatário não pode ser trocado",
+                                         "Este projeto já tem histórico compartilhado. Crie um novo projeto para outro cliente.")
                         db.execute("UPDATE projects SET client_email=?, invite_seed=?, expires=? WHERE id=?",
                                    (email, token(), now + WEEK, pid))
                         review.revoke(db, pid)
                         db.execute("UPDATE proposal_versions SET revoked=? WHERE project=? AND revoked IS NULL", (now, pid))
                     return redirect(f"/projetos/{pid}")
+                contract_panel = ""
+                contract_base = f"/{'contratacoes' if is_client else 'projetos'}/{pid}"
+                contract_available = bool(not is_guest and self.agreement_demo and holder and owner_mail
+                    and project["client_email"].endswith("@example.com") and owner_mail["email"].endswith("@example.com")
+                    and agreements.can_access(db, pid, owner))
+                if contract_available:
+                    contract_panel = f'<section class="panel"><h2>Contrato do projeto</h2><p>Minuta de teste e confirmação dos termos em separado.</p><a class="button-link" href="{contract_base}/contrato">Abrir contrato do projeto</a></section>'
+                if operation in CONTRACT_OPS:
+                    if not contract_available:
+                        return error("404 Not Found", "Contrato não encontrado", "A minuta de teste só fica disponível a participantes verificados.")
+                    original = db.execute("""SELECT v.* FROM hires h JOIN negotiation_versions v
+                       ON v.negotiation=h.negotiation AND v.version=h.version WHERE h.project=?""",
+                       (pid,)).fetchone() if hire else db.execute("""SELECT * FROM proposal_versions
+                       WHERE project=? AND revoked IS NULL AND owner_accepted IS NOT NULL
+                       AND client_accepted IS NOT NULL ORDER BY version DESC LIMIT 1""", (pid,)).fetchone()
+                    return self.contract_route(db, project, contract_base, method, operation, fields, owner, session, now,
+                                               is_client, original, env, respond, redirect, error)
                 shared = db.execute("""SELECT * FROM proposal_versions WHERE project=?
                     AND revoked IS NULL ORDER BY version DESC LIMIT 1""", (pid,)).fetchone()
                 if hire and method == "POST" and operation in {"proposta", "proposta-publicar", "proposta-aceitar", "aceitar-proposta", "renovar"}:
@@ -750,17 +904,97 @@ class App:
                                (now, pid, shared["version"]))
                     area = "revisao" if is_guest else "contratacoes" if is_client else "projetos"
                     return redirect(f"/{area}/{ident}#proposta")
-                rows = db.execute("SELECT * FROM deliveries WHERE project=? ORDER BY version DESC", (pid,)).fetchall()
+                rows = db.execute("""SELECT d.*,f.name AS file_name,f.sha256 AS file_hash,
+                    i.reported AS access_reported,i.resolved AS access_resolved,a.reviewer,
+                    COALESCE(m.kind,CASE WHEN f.name IS NULL THEN 'link' ELSE 'file' END) AS material_kind,
+                    COALESCE(m.release_ref,'') AS release_ref, COALESCE(m.video_url,'') AS video_url
+                    FROM deliveries d LEFT JOIN delivery_files f USING(project,version)
+                    LEFT JOIN delivery_access_issues i USING(project,version)
+                    LEFT JOIN delivery_approvals a USING(project,version)
+                    LEFT JOIN delivery_material m USING(project,version)
+                    WHERE d.project=? ORDER BY d.version DESC""", (pid,)).fetchall()
                 current = rows[0] if rows else None
+                issue_open = current and current["access_reported"] is not None and current["access_resolved"] is None
+                area = "revisao" if is_guest else "contratacoes" if is_client else "projetos"
+                base = f"/{area}/{ident}"
+                if method == "GET" and operation in {"material", "comprovante"}:
+                    versions = [env.get("QUERY_STRING", "")[2:]] if re.fullmatch(r"v=[0-9]{1,9}", env.get("QUERY_STRING", "")) else []
+                    selected = next((r for r in rows if versions == [str(r["version"])]), None)
+                    if selected is None:
+                        return error("404 Not Found", "Versão não encontrada", "Confira o histórico.", guest=is_guest)
+                    if operation == "material" and selected["file_name"]:
+                        item = delivery_files.lookup(db, pid, selected["version"])
+                        headers = [h for h in delivery_files.download_headers(item)
+                                   if h[0].lower() not in {"content-type", "cache-control", "x-content-type-options", "content-length"}]
+                        return respond("200 OK", item["data"], headers, "application/octet-stream")
+                    if operation == "comprovante" and selected["stage"] == "approved":
+                        receipt = self.approval_receipt(project, selected)
+                        return respond("200 OK", receipt, [("Content-Disposition", 'attachment; filename="comprovante-entrega.txt"')],
+                                       "text/plain; charset=utf-8")
+                    return error("404 Not Found", "Arquivo não encontrado", "Confira o histórico.", guest=is_guest)
+                if method == "POST" and operation in {"problema-acesso", "acesso-resolvido"}:
+                    if not current or current["stage"] != "waiting" or fields.get("version") != str(current["version"]):
+                        return error("409 Conflict", "Essa versão já mudou", "Reabra a entrega atual.", guest=is_guest)
+                    version = current["version"]
+                    if operation == "problema-acesso":
+                        if current["file_name"]:
+                            return error("409 Conflict", "Arquivo anexado", "Use o botão de download ou descreva a dificuldade no comentário.", guest=is_guest)
+                        updated = db.execute("""INSERT INTO delivery_access_issues VALUES(?,?,?,NULL)
+                            ON CONFLICT(project,version) DO UPDATE SET reported=excluded.reported,resolved=NULL
+                            WHERE delivery_access_issues.resolved IS NOT NULL""", (pid,version,now))
+                        if updated.rowcount:
+                            notifications.add(db, project["owner"], "access_issue", "owner", pid, now)
+                    else:
+                        updated = db.execute("""UPDATE delivery_access_issues SET resolved=?
+                            WHERE project=? AND version=? AND resolved IS NULL""", (now,pid,version))
+                        if updated.rowcount:
+                            notifications.add(db, project["owner"], "access_restored", "owner", pid, now)
+                    return redirect(base)
+                scope_panel = ""
+                if not is_guest and holder and (operation in {"alterar-escopo", "decidir-escopo"} or
+                                                (method == "GET" and operation is None)):
+                    original = db.execute("""SELECT v.* FROM hires h JOIN negotiation_versions v
+                       ON v.negotiation=h.negotiation AND v.version=h.version WHERE h.project=?""",
+                       (pid,)).fetchone() if hire else None
+                    if not hire and shared and shared["owner_accepted"] is not None and shared["client_accepted"] is not None:
+                        original = shared
+                    if original:
+                        try:
+                            amendments = scope_changes.list_changes(db, pid, owner)
+                            if method == "POST":
+                                other = project["owner"] if is_client else holder["account"]
+                                target = "owner" if is_client else "client"
+                                if operation == "alterar-escopo":
+                                    new_terms = proposal_values(fields)
+                                    active = next((row for row in amendments if row["status"] == "accepted"), original)
+                                    if new_terms == tuple(active[k] for k in ("scope","due","cents","terms")):
+                                        raise scope_changes.ChangeConflict("Altere pelo menos um termo do combinado atual.")
+                                    scope_changes.propose(db, pid, owner, new_terms, now)
+                                    notifications.add(db, other, "scope_proposal", target, pid, now)
+                                else:
+                                    scope_changes.decide(db, pid, owner, fields.get("version"), fields.get("decision"), now)
+                                    notifications.add(db, other, "scope_decision", target, pid, now)
+                                return redirect(base + "#combinado")
+                            scope_panel = self.scope_panel(base, session, owner, original, amendments)
+                        except scope_changes.ChangeNotFound:
+                            if method == "POST":
+                                return error("404 Not Found", "Alteração não disponível", "Confira o projeto e a sua conta.")
+                        except scope_changes.ChangeConflict as exc:
+                            return error("409 Conflict", "Alteração não registrada", str(exc))
+                        except scope_changes.InvalidChange as exc:
+                            return error("400 Bad Request", "Confira a alteração", str(exc))
                 if method == "GET" and operation is None:
                     if is_guest or is_client:
                         content = self.client_view(project, rows, session if is_client else browser, shared,
                                                    signed_in=is_client, claimable=claimable and holder is None, hire=hire,
-                                                   guest_id=ident if is_guest else None)
+                                                   guest_id=ident if is_guest else None, scope_panel=scope_panel,
+                                                   contract_panel=contract_panel)
                     else:
                         draft = db.execute("SELECT * FROM proposals WHERE project=?", (pid,)).fetchone()
                         content = self.project_view(session, project, rows, now, draft, shared, hire=hire,
-                                                    linked=bool(holder), same_recipient=not distinct)
+                                                    linked=bool(holder), recipient_locked=bool(rows or shared or recipient_has_history(db, pid)),
+                                                    same_recipient=not distinct, scope_panel=scope_panel,
+                                                    contract_panel=contract_panel)
                     return respond("200 OK", content)
                 if method == "POST" and operation == "proposta":
                     values = proposal_values(fields)
@@ -777,32 +1011,141 @@ class App:
                     review.revoke(db, pid)
                     return redirect(f"/projetos/{pid}")
                 if method == "POST" and operation == "entregar":
-                    if current and current["stage"] != "changes":
+                    if current and current["stage"] != "changes" and not issue_open:
                         return error("409 Conflict", "A revisão ainda não permite uma nova versão", "Só é possível enviar uma nova versão depois de um pedido de ajuste.")
                     link, note = fields.get("link", ""), fields.get("note", "")
-                    try:
-                        url = urlsplit(link)
-                        valid_link = (url.scheme == "https" and bool(url.hostname) and url.username is None
-                                      and url.password is None and not any(c.isspace() for c in link)
-                                      and "\\" not in link and not any(ord(c) < 32 for c in link))
-                    except ValueError:
-                        valid_link = False
-                    if not valid_link or len(link) > 1500 or len(note) > 1000:
-                        return error("400 Bad Request", "Confira o link da entrega", "Use um link HTTPS válido e uma nota de até 1.000 caracteres.")
+                    kind = fields.get("material_kind") or ("file" if upload else "link")
+                    release_ref, video_url = fields.get("release_ref", ""), fields.get("video_url", "")
+                    if kind not in MATERIAL_KINDS or len(note) > 1000 or (
+                            release_ref and (len(release_ref) > 120 or not release_ref.isprintable())):
+                        return error("400 Bad Request", "Confira o material",
+                                     "Escolha um tipo, uma referência de até 120 caracteres e uma nota de até 1.000.")
+                    if kind == "file":
+                        if not upload or link or video_url:
+                            return error("400 Bad Request", "Confira o arquivo", "Selecione um arquivo sem preencher os campos de link.")
+                    elif upload or not is_https_link(link) or (
+                            video_url and (kind != "site" or video_url == link or not is_https_link(video_url))):
+                        return error("400 Bad Request", "Confira os links",
+                                     "Use um link HTTPS para o material. Somente Site aceita um vídeo complementar.")
+                    if kind == "site" and not release_ref:
+                        return error("400 Bad Request", "Informe a versão do site",
+                                     "Use a versão publicada, a tag ou a referência da release para identificar o que foi entregue.")
+                    if upload and not delivery_files.has_capacity(db, pid, owner, len(upload.data)):
+                        return error("409 Conflict", "Limite de anexos atingido",
+                                     "Use um link HTTPS com acesso restrito ou fale com o responsável pelo ambiente de teste.")
                     version = (current["version"] + 1) if current else 1
                     db.execute("""INSERT INTO deliveries (project,version,link,note,stage,sent)
                         VALUES (?,?,?,?,'waiting',?)""", (pid, version, link, note, now))
+                    db.execute("INSERT INTO delivery_material VALUES (?,?,?,?,?)",
+                               (pid, version, kind, release_ref, video_url))
+                    if upload:
+                        delivery_files.store(db, pid, version, upload)
+                    if issue_open:
+                        db.execute("UPDATE delivery_access_issues SET resolved=? WHERE project=? AND version=?",
+                                   (now, pid, current["version"]))
+                    if holder:
+                        notifications.add(db, holder["account"], "delivery", "client", pid, now)
                     return redirect(f"/projetos/{pid}")
-                if method == "POST" and operation == "responder":
-                    decision, feedback = fields.get("decision", ""), fields.get("feedback", "")
+                if method == "POST" and operation in {"responder", "aprovar-entrega"}:
+                    decision = "approved" if operation == "aprovar-entrega" else fields.get("decision", "")
+                    feedback = fields.get("feedback", "")
                     if decision not in {"approved", "changes"} or len(feedback) > 1000 or (decision == "changes" and not feedback):
                         return error("400 Bad Request", "Confira a resposta", "Para pedir ajustes, descreva o que falta em até 1.000 caracteres.", guest=True)
                     if not current or current["stage"] != "waiting" or fields.get("version") != str(current["version"]):
                         return error("409 Conflict", "Essa versão já mudou", "Reabra o link para ver a versão atual.", guest=True)
+                    if decision == "approved" and issue_open:
+                        return error("409 Conflict", "O acesso ainda está pendente",
+                                     "Confirme que consegue abrir o material antes de aprovar.", guest=is_guest)
+                    if operation == "responder" and decision == "approved":
+                        return respond("200 OK", self.approval_confirmation(
+                            project, current, base, session if is_client else browser,
+                            feedback, signed_in=is_client))
                     db.execute("UPDATE deliveries SET stage=?,feedback=?,reviewed=? WHERE project=? AND version=?",
                                (decision, feedback, now, pid, current["version"]))
-                    return redirect(f"/{'contratacoes' if is_client else 'revisao'}/{ident}")
+                    if issue_open:
+                        db.execute("UPDATE delivery_access_issues SET resolved=? WHERE project=? AND version=?",
+                                   (now,pid,current["version"]))
+                    if decision == "approved":
+                        reviewer = ("Conta do contratante: " + (db.execute(
+                            "SELECT name FROM account_profiles WHERE account_id=?", (owner,)).fetchone()
+                            or [project["client"]])[0]) if is_client else "Convidado verificado"
+                        db.execute("INSERT INTO delivery_approvals VALUES (?,?,?)", (pid,current["version"],reviewer))
+                    notifications.add(db, project["owner"], "approved" if decision == "approved" else "revision",
+                                      "owner", pid, now)
+                    return redirect(base)
         return error("404 Not Found", "Página não encontrada", "Confira o endereço.", guest=bool(guest))
+
+    @staticmethod
+    def contract_route(db, project, base, method, operation, fields, actor, session, now,
+                       is_client, original, env, respond, redirect, error):
+        pid = project["id"]
+        destination = base + "/contrato"
+        try:
+            rows = agreements.list_versions(db, pid, actor)
+            latest = rows[0] if rows else None
+            if method == "GET" and operation in {"contrato", "contrato-baixar"}:
+                query = env.get("QUERY_STRING", "")
+                if query and not re.fullmatch(r"v=[1-9][0-9]{0,8}", query):
+                    return error("404 Not Found", "Versão não encontrada", "Abra o histórico do contrato.")
+                row = next((item for item in rows if str(item["version"]) == query[2:]), None) if query else latest
+                if query and row is None:
+                    return error("404 Not Found", "Versão não encontrada", "Abra o histórico do contrato.")
+                if operation == "contrato-baixar":
+                    if row is None:
+                        return error("404 Not Found", "Minuta indisponível", "Abra o contrato do projeto.")
+                    return respond("200 OK", agreement_views.download(row, latest, stamp),
+                        [("Content-Disposition", f'attachment; filename="contrato-teste-v{row["version"]}.txt"')],
+                        "text/plain; charset=utf-8")
+                return respond("200 OK", agreement_views.render(base, session, rows, row, not is_client, original,
+                    page=page, hidden=hidden, stamp=stamp, money=marketplace.money, day=marketplace.day))
+            if method == "POST" and operation in {"contrato-publicar", "contrato-confirmar"}:
+                parties = agreements.parties(db, pid, actor)
+                if operation == "contrato-publicar":
+                    if is_client:
+                        raise agreements.AgreementNotFound("Só o freelancer pode disponibilizar a minuta.")
+                    new_body = agreement_views.compose(project["title"], parties, fields)
+                    row = agreements.publish(db, pid, actor, new_body, now)
+                    if not latest or latest["version"] != row["version"]:
+                        notifications.add(db, parties["client_id"], "contract_pending", "client", pid, now)
+                else:
+                    if fields.get("ack") != "sim":
+                        raise agreements.InvalidAgreement("Leia a minuta e marque a confirmação antes de continuar.")
+                    prior = latest["client_accepted" if is_client else "owner_accepted"] if latest else None
+                    row = agreements.confirm(db, pid, actor, fields.get("version"), fields.get("sha256"), now)
+                    if prior is None:
+                        other = parties["owner_id"] if is_client else parties["client_id"]
+                        kind = "contract_final" if agreement_views.is_final(row) else "contract_partial"
+                        notifications.add(db, other, kind, "owner" if is_client else "client", pid, now)
+                return redirect(destination)
+        except agreements.AgreementNotFound:
+            return error("404 Not Found", "Contrato não encontrado", "A minuta de teste só fica disponível a participantes verificados.")
+        except agreements.AgreementConflict as exc:
+            return error("409 Conflict", "Confirmação não registrada", str(exc))
+        except ValueError as exc:
+            return error("400 Bad Request", "Confira a minuta", str(exc))
+        return error("405 Method Not Allowed", "Operação não disponível", "Abra o contrato do projeto.")
+
+    @staticmethod
+    def inbox_view(session, inbox, reminders):
+        action = "/notificacoes/abrir"
+        clear = "/notificacoes/ler-todas"
+        rows = "".join(f"""<li class="version">
+<div><strong>{e(notifications.LABELS[item["kind"]])}</strong>
+<small>{stamp(item["created"])} · {"Nova" if item["read_at"] is None else "Lida"}</small></div>
+<form method="post" action="{action}">{hidden(session, action)}
+<input type="hidden" name="id" value="{item["id"]}"><button>Abrir atualização</button></form></li>"""
+                       for item in inbox)
+        due = "".join(f'<li><a href="/contratacoes/{item["id"]}"><strong>{e(item["title"])}</strong></a>'
+                      f' <small>Revisão sugerida até {stamp(item["sent"] + REVIEW_WINDOW)}</small></li>'
+                      for item in reminders)
+        reminder_panel = f'<section class="panel"><h2>Revisões próximas ou atrasadas</h2><ul>{due}</ul></section>' if due else ""
+        mark = (f'<form method="post" action="{clear}">{hidden(session, clear)}'
+                '<button class="secondary">Marcar todas como lidas</button></form>') if any(
+                    item["read_at"] is None for item in inbox) else ""
+        messages = f'<ol class="versions">{rows}</ol>' if rows else '<p>Nenhuma atualização por enquanto.</p>'
+        return page("Notificações", f"""<section class="hero compact"><h1>Notificações</h1>
+<p>Acompanhe mudanças nas suas propostas, projetos e entregas.</p></section>{reminder_panel}
+<section class="panel notification-list"><h2>Atualizações</h2>{mark}{messages}</section>""", session=session)
 
     @staticmethod
     def account_view(path, form_token, message=""):
@@ -978,7 +1321,7 @@ class App:
 <fieldset class="theme-options"><legend>Tema</legend>{options}</fieldset>
 <button>Salvar tema</button></form></section>""", session=session)
 
-    def project_view(self, session, project, rows, now, draft=None, shared=None, *, hire=None, linked=False, same_recipient=False):
+    def project_view(self, session, project, rows, now, draft=None, shared=None, *, hire=None, linked=False, recipient_locked=False, same_recipient=False, scope_panel="", contract_panel=""):
         pid = project["id"]
         state = rows[0]["stage"] if rows else "draft"
         review_path = f"/revisao/{invites.identifier(self.invite_key, project)}"
@@ -995,11 +1338,25 @@ class App:
             proposal += App.shared_proposal(shared, session, proposal_path + "-aceitar", is_guest=False)
         submit = f"/projetos/{pid}/entregar"
         send = ""
-        if state in {"draft", "changes"}:
+        if state == "waiting":
+            send = f'<section class="panel"><h2>Aguardando o contratante</h2><p>Revisão sugerida até {stamp(rows[0]["sent"] + REVIEW_WINDOW)}.</p></section>'
+        issue_open = bool(rows and rows[0]["access_reported"] is not None and rows[0]["access_resolved"] is None)
+        if state in {"draft", "changes"} or issue_open:
             next_ver = 1 if not rows else rows[0]["version"] + 1
-            send = f"""<section class="panel"><p class="eyebrow">Próximo passo</p><h2>Enviar versão {next_ver}</h2>
-<form method="post" action="{submit}">{hidden(session, submit)}
-{label("Link da entrega","link",1500,placeholder="https://example.com/versao-1",kind="url")}
+            hint = "<p>O contratante informou que não consegue abrir o material. Envie um arquivo ou uma nova versão com acesso corrigido.</p>" if issue_open else ""
+            send = f"""<section class="panel"><p class="eyebrow">Sua vez</p><h2>Enviar versão {next_ver}</h2>{hint}
+<form method="post" action="{submit}" enctype="multipart/form-data">{hidden(session, submit)}
+<label>Tipo de entrega<select name="material_kind" required>
+<option value="" selected>Selecione o tipo</option><option value="site">Site</option>
+<option value="video">Vídeo demonstrativo</option><option value="file">Arquivo</option>
+</select></label>
+<p>Para <strong>Site</strong>, preencha o link principal e a versão publicada. Para <strong>Vídeo</strong>, coloque o vídeo no link principal. Se escolher <strong>Arquivo</strong>, deixe os links em branco.</p>
+{label("Link principal do site ou vídeo","link",1500,placeholder="https://example.com/versao-1",kind="url",optional=True)}
+<label>Versão ou referência da release (obrigatória para Site)
+<input name="release_ref" maxlength="120" placeholder="Ex.: v1.2.0 ou tag de publicação"></label>
+{label("Vídeo complementar (só para Site)","video_url",1500,placeholder="https://example.com/video",kind="url",optional=True)}
+<label>Arquivo (até 5 MiB)<input type="file" name="attachment" accept=".pdf,.png,.jpg,.jpeg,.txt"></label>
+<small>Confira as permissões no serviço externo. Não inclua senhas no link ou na nota.</small>
 {label("Nota para o cliente","note",1000,optional=True,kind="area")}
 <button>Registrar entrega</button></form></section>"""
         link_label = "Abrir visão do cliente" if project["expires"] > now else "Link expirado"
@@ -1008,12 +1365,12 @@ class App:
             link_control = "Cadastre o e-mail do cliente para liberar o convite"
         recipient_form = f"""<form method="post" action="{recipient}">{hidden(session, recipient)}
 {label("Novo e-mail do cliente","client_email",254,kind="email")}
-<button class="secondary">Salvar destinatário</button><small>Trocar o e-mail cancela o convite e a proposta anteriores. O novo destinatário poderá ver o histórico das entregas após se verificar. Se for outro cliente, crie um novo projeto.</small></form>"""
+<button class="secondary">Salvar destinatário</button><small>Trocar o e-mail invalida o convite anterior. Confira o destinatário antes de compartilhar propostas ou enviar entregas.</small></form>"""
         if same_recipient:
             link_control = "Convite indisponível até corrigir o destinatário"
-            proposal = '<section class="panel"><h2>Confira as partes</h2><p>Este projeto antigo usa o mesmo e-mail nos dois lados. Corrija o destinatário antes de compartilhar ou aceitar novos termos.</p></section>'
-        if linked:
-            recipient_form = "<p>O cliente vinculou a conta. Para outro cliente, crie um novo projeto.</p>"
+            proposal = '<section class="panel"><h2>Confira as partes</h2><p>Este projeto antigo usa o mesmo e-mail nos dois lados. Se ainda não houver compartilhamento, corrija o destinatário. Caso contrário, crie um novo projeto.</p></section>'
+        if linked or recipient_locked:
+            recipient_form = "<p>O destinatário não pode ser trocado após o vínculo, uma proposta compartilhada ou uma entrega. Para outro cliente, crie um novo projeto.</p>"
         sharing = f"""<section class="panel"><p class="eyebrow">Compartilhamento</p><h2>Link de revisão</h2>
 <p>O convite exige um código enviado ao e-mail cadastrado. Nesta versão ele só funciona neste computador.</p>
 <p>Destinatário: {e(project["client_email"] or "Não cadastrado")}</p>
@@ -1026,7 +1383,7 @@ class App:
             sharing = '<section class="panel"><h2>Acesso do contratante</h2><p>O projeto aparece em “Minhas contratações” para a conta que aceitou a proposta.</p></section>'
         return page(project["title"], f"""<p><a class="back" href="/">Voltar ao painel</a></p><section class="hero compact">
 <p class="eyebrow">Projeto · {e(project["client"])}</p><h1>{e(project["title"])}</h1>{badge(state)}</section>
-<div class="grid"><div class="stack"><section class="panel"><p class="eyebrow">Linha do tempo</p><h2>Histórico de entregas</h2>{history(rows)}</section>{proposal}</div>
+<div class="grid"><div class="stack"><section class="panel"><p class="eyebrow">Linha do tempo</p><h2>Histórico de entregas</h2>{history(rows, f"/projetos/{pid}")}</section>{contract_panel}{scope_panel}{proposal}</div>
 <div class="stack">{send}{sharing}</div></div>""", session=session)
 
     @staticmethod
@@ -1082,7 +1439,83 @@ class App:
 <button>Confirmar código</button></form></section>""", guest=True)
 
     @staticmethod
-    def client_view(project, rows, credential, shared=None, *, signed_in=False, claimable=False, hire=None, guest_id=None):
+    def scope_panel(base, session, account, original, amendments):
+        def show(row):
+            return (f'<p class="pre"><strong>Escopo:</strong> {e(row["scope"])}</p>'
+                    f'<p><strong>Valor:</strong> {marketplace.money(row["cents"])} · '
+                    f'<strong>Prazo:</strong> {marketplace.day(row["due"])}</p>'
+                    f'<p class="pre"><strong>Condições:</strong> {e(row["terms"] or "Não informadas")}</p>')
+        pending = next((row for row in amendments if row["status"] == "pending"), None)
+        latest = next((row for row in amendments if row["status"] == "accepted"), original)
+        change_path, decision_path = base + "/alterar-escopo", base + "/decidir-escopo"
+        controls = ""
+        if pending and pending["author"] == account:
+            controls = "<p>Aguardando resposta da outra parte. O combinado atual não mudou.</p>"
+        elif pending:
+            version = pending["version"]
+            controls = f"""<form method="post" action="{decision_path}">{hidden(session,decision_path)}
+<input type="hidden" name="version" value="{version}">
+<div class="actions"><button name="decision" value="accepted">Aceitar alteração {version}</button>
+<button class="secondary" name="decision" value="declined">Recusar alteração</button></div></form>"""
+        else:
+            value = f'{latest["cents"] // 100},{latest["cents"] % 100:02d}'
+            controls = f"""<details><summary>Propor alteração no combinado</summary>
+<p>Para trabalho novo ou mudança de prazo ou preço. Pedidos de correção da entrega ficam na revisão.</p>
+<form method="post" action="{change_path}">{hidden(session,change_path)}
+<label>Escopo revisado<textarea name="scope" maxlength="4000" required>{e(latest["scope"])}</textarea></label>
+<label>Novo prazo<input name="due" type="date" value="{e(latest["due"])}" required></label>
+<label>Valor total em reais<input name="amount" inputmode="decimal" maxlength="11" value="{value}" required></label>
+<label>Condições (opcional)<textarea name="terms" maxlength="2000">{e(latest["terms"])}</textarea></label>
+<button>Propor alteração</button></form></details>"""
+        status_names = {"pending":"Aguardando resposta", "accepted":"Aceita", "declined":"Recusada"}
+        history_items = "".join(f'<section><h3>Alteração {row["version"]} · {status_names[row["status"]]}</h3>'
+                                f'<small>Proposta em {stamp(row["proposed"])}</small>{show(row)}</section>'
+                                for row in amendments)
+        later = f'<details><summary>Ver alterações ({len(amendments)})</summary>{history_items}</details>' if history_items else ""
+        proposed = ('<section><h3>Alteração pendente</h3>' + show(pending) + '</section>') if pending else ""
+        headline = "Combinado atual (inclui alteração aceita)" if latest is not original else "Combinado atual"
+        return f"""<section class="panel" id="combinado"><h2>{headline}</h2>{show(latest)}
+<details><summary>Ver acordo original</summary>{show(original)}</details>
+{proposed}{controls}{later}</section>"""
+
+    @staticmethod
+    def approval_receipt(project, row):
+        material = (f'Arquivo: {row["file_name"]}\nSHA-256: {row["file_hash"]}'
+                    if row["file_name"] else "Link externo: o conteúdo do arquivo não foi preservado pelo Entrega Clara.")
+        title = " ".join(project["title"].split())
+        reviewer = " ".join((row["reviewer"] or "Contratante (registro anterior)").split())
+        reference = f"Versão informada: {row['release_ref']}\n" if row["release_ref"] else ""
+        return (f"Entrega Clara | Comprovante de aprovação\nProjeto: {title}\n"
+                f"Tipo de material: {MATERIAL_KINDS[row['material_kind']]}\n{reference}"
+                f"Versão da entrega: {row['version']}\n"
+                f"Quem aprovou: {reviewer}\n"
+                f"Data e hora: {stamp(row['reviewed'])}\n{material}\n"
+                "Este registro não é uma assinatura nem um comprovante de pagamento.\n")
+
+    @staticmethod
+    def approval_confirmation(project, delivery, base, credential, feedback, *, signed_in):
+        version = delivery["version"]
+        material = (f'<p>Arquivo preservado: <strong>{e(delivery["file_name"])}</strong>.</p>'
+                    if delivery["file_name"] else
+                    "<p>Material por link externo. O Entrega Clara não congela esse conteúdo.</p>")
+        action = base + "/aprovar-entrega"
+        comment = f'<p><strong>Comentário:</strong> {e(feedback)}</p>' if feedback else ""
+        nav = {"session": credential} if signed_in else {"guest": True}
+        return page("Confirmar aprovação", f"""<section class="panel">
+<p class="eyebrow">Última etapa</p><h1>Confirmar aprovação?</h1>
+<p>Você vai aprovar a versão {version} da entrega de <strong>{e(project["title"])}</strong>.</p>
+{material}{delivery_reference(delivery)}
+<p><strong>Após confirmar, não será possível desfazer a aprovação, recusar a entrega ou pedir ajustes pelo site.</strong></p>
+<p>Este é um registro de revisão. Não assina contrato, não libera pagamento e não afasta direitos aplicáveis.</p>
+{comment}
+<form method="post" action="{action}">{hidden(credential, action)}
+<input type="hidden" name="version" value="{version}">
+<input type="hidden" name="feedback" value="{e(feedback)}">
+<div class="actions"><a class="button-link" href="{base}">Voltar sem aprovar</a>
+<button>Confirmar aprovação</button></div></form></section>""", **nav)
+
+    @staticmethod
+    def client_view(project, rows, credential, shared=None, *, signed_in=False, claimable=False, hire=None, guest_id=None, scope_panel="", contract_panel=""):
         base = f'/contratacoes/{project["id"]}' if signed_in else f"/revisao/{guest_id}"
         accept_path = base + "/aceitar-proposta"
         proposal = App.shared_proposal(shared, credential, accept_path, is_guest=True) if shared else ""
@@ -1099,20 +1532,32 @@ class App:
             return page(project["title"], f"""{back}<section class="hero compact"><p class="eyebrow">Portal de revisão</p>
 <h1>{e(project["title"])}</h1><p>Cliente: {e(project["client"])}</p></section>
 <section class="panel"><h2>Nenhum material enviado</h2>
-<p>A primeira entrega vai aparecer aqui assim que o responsável enviar.</p></section>{proposal}""", **nav)
+<p>A primeira entrega vai aparecer aqui assim que o responsável enviar.</p></section>{contract_panel}{scope_panel}{proposal}""", **nav)
 
         current = rows[0]
         state = current["stage"]
         if state == "waiting":
             action = base + "/responder"
+            version = current["version"]
+            issue_open = current["access_reported"] is not None and current["access_resolved"] is None
+            access_operation = "acesso-resolvido" if issue_open else "problema-acesso"
+            access_action = f"{base}/{access_operation}"
+            access_label = "Já consigo abrir o material" if issue_open else "Não consigo abrir o material"
+            access_form = (f'<form method="post" action="{access_action}">{hidden(credential, access_action)}'
+                           f'<input type="hidden" name="version" value="{version}">'
+                           f'<button class="secondary">{access_label}</button></form>') if not current["file_name"] else ""
+            approve = '<button name="decision" value="approved">Revisar aprovação</button>' if not issue_open else ""
+            next_step = ("Problema de acesso registrado. O freelancer pode corrigir o acesso ou enviar outra versão."
+                         if issue_open else f"Sua vez de revisar. Prazo sugerido: {stamp(current['sent'] + REVIEW_WINDOW)}. Nada é aprovado automaticamente.")
             decision = f"""<section class="panel"><p class="eyebrow">Sua decisão</p>
 <h2>Revisar versão {current["version"]}</h2>
-<p>Confira o material antes de aprovar. Se algo precisar mudar, descreva o ajuste no comentário.</p>
+<p><strong>{next_step}</strong></p>
+<p>Confira o material antes de decidir. Se algo precisar mudar, descreva o ajuste no comentário.</p>
 <form method="post" action="{action}">{hidden(credential, action)}
 <input type="hidden" name="version" value="{current["version"]}">
 {label("Comentário","feedback",1000,placeholder="Ex.: Atualizar a cor do botão principal",optional=True,kind="area")}
-<div class="actions"><button name="decision" value="approved">Aprovar entrega</button>
-<button name="decision" value="changes" class="secondary">Pedir ajustes</button></div></form>
+<div class="actions">{approve}
+<button name="decision" value="changes" class="secondary">Pedir ajustes</button></div></form>{access_form}
 <p class="review-disclaimer">A aprovação registra a decisão sobre esta entrega. Não é uma assinatura de contrato.</p></section>"""
         else:
             title, message = (
@@ -1125,9 +1570,9 @@ class App:
         return page(project["title"], f"""{back}<section class="hero compact">
 <p class="eyebrow">Portal de revisão</p><h1>{e(project["title"])}</h1>
 <p>Cliente: {e(project["client"])}</p>{badge(state)}</section>
-<div class="grid review-grid">{current_delivery(current)}{decision}</div>
+<div class="grid review-grid">{current_delivery(current, base)}{decision}</div>
 <details class="panel history-panel" open><summary><span>Histórico de entregas</span>
-<small>{count}</small></summary>{history(rows)}</details>{proposal}""", **nav)
+<small>{count}</small></summary>{history(rows, base)}</details>{contract_panel}{scope_panel}{proposal}""", **nav)
 
 
 class LocalRequestHandler(WSGIRequestHandler):
@@ -1149,6 +1594,11 @@ class LocalServer(ThreadingMixIn, WSGIServer):
     # A browser can open a connection before it sends a request.
     daemon_threads = True
 
+    def get_request(self):
+        connection, address = super().get_request()
+        connection.settimeout(15)
+        return connection, address
+
 
 def make_local_server(app, port, *, tls=None):
     handler = TLSRequestHandler if tls else LocalRequestHandler
@@ -1168,6 +1618,7 @@ def main():
     parser.add_argument("--db", default=BASE / "entrega-clara.sqlite3", type=Path)
     parser.add_argument("--tls-cert", type=Path, help="Certificado PEM da homologação local")
     parser.add_argument("--tls-key", type=Path, help="Chave PEM da homologação local")
+    parser.add_argument("--contratos-demo", action="store_true", help="Habilita contratos para contas fictícias example.com")
     mail = parser.add_mutually_exclusive_group()
     mail.add_argument("--demo-email", action="store_true", help="Simula e-mail no terminal para endereços de exemplo")
     mail.add_argument("--smtp-email", action="store_true", help="Usa SMTP com TLS e configurações de ambiente")
@@ -1186,7 +1637,7 @@ def main():
         send_code = smtp_sender() if args.smtp_email else review.demo_send if args.demo_email else None
     except ValueError as error:
         parser.error(str(error))
-    with make_local_server(App(args.db, send_code=send_code), args.port, tls=tls) as server:
+    with make_local_server(App(args.db, send_code=send_code, agreement_demo=args.contratos_demo), args.port, tls=tls) as server:
         scheme = "https" if tls else "http"
         print(f"Entrega Clara: {scheme}://127.0.0.1:{server.server_port}/", flush=True)
         try:

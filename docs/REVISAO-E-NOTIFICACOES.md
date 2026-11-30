@@ -1,0 +1,11 @@
+# Notificações, material e revisão
+
+- O sino é privado por conta. Mostra propostas, contrapropostas, aceite, novas entregas, ajustes, problemas de acesso, aprovação e alterações no combinado. **Abrir atualização** marca somente aquele item como lido e abre o projeto ou negociação correspondente. Não envia e-mail, push nem Telegram.
+- Uma entrega sugere três dias para revisão. Quando falta um dia, ela também aparece na lista **Revisões próximas ou atrasadas**. O prazo é apenas um lembrete; não gera aprovação automática.
+- O freelancer escolhe um link HTTPS ou um anexo de até 5 MiB (PDF, PNG, JPEG ou TXT). Arquivos ficam no banco vinculados à versão, são entregues como download apenas às partes autorizadas e têm SHA-256. A aplicação não consulta URLs externas e não promete congelar nem proteger o conteúdo hospedado fora dela. Validação de formato não equivale a antivírus.
+- **Não consigo abrir o material** avisa o freelancer sem rejeitar a entrega. Até resolver o acesso ou substituir a versão, não é possível aprovar. Pedir ajustes continua disponível.
+- A aprovação continua em duas etapas. O comprovante por versão identifica projeto, parte, hora e, para anexos, nome e SHA-256. Não é assinatura nem prova de pagamento.
+- **Combinado atual** mostra os termos aceitos, com o acordo original preservado. Alterações de escopo, prazo ou preço são propostas separadas. A outra parte aceita ou recusa; até o segundo aceite os termos anteriores não mudam.
+- As tabelas são adicionadas sem reescrever as entregas antigas. O backup agora também inclui os anexos; proteja seu acesso e defina retenção antes de produção. Cotas de homologação: 25 MiB por projeto, 100 MiB por conta de freelancer e 1 GiB total de dados de anexos.
+
+\n- Tipos de entrega: **Site** com endereço HTTPS e versão/release (mais um vídeo opcional), **Vídeo demonstrativo** com um endereço HTTPS, ou **Arquivo**. Links abrem fora do portal; não são baixados pelo servidor nem congelados. O comprovante registra a referência informada, não valida a publicação externa.\n

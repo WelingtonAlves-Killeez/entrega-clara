@@ -3,6 +3,7 @@ from datetime import date
 import re
 
 from auth import token
+import notifications
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS opportunities (
@@ -240,6 +241,7 @@ def handle(db, path, method, fields, account, session, now, *, page, e, hidden, 
             nid = token()[:24]
             db.execute("INSERT INTO negotiations VALUES (?,?,?)", (nid, key, account))
             add_version(db, nid, 1, account, values, now)
+            notifications.add(db, listing["hirer"], "proposal", "negotiation", nid, now)
             return redirect(f"/negociacoes/{nid}")
         return missing()
 
@@ -278,6 +280,7 @@ def handle(db, path, method, fields, account, session, now, *, page, e, hidden, 
             return conflict("Esta negociação está encerrada. Consulte o histórico.")
         if fields.get("version") != str(current["version"]):
             return conflict("A proposta mudou. Volte à negociação e confira a versão atual.")
+        counterpart = row["freelancer"] if hirer else row["hirer"]
         if operation == "revisar":
             values = proposal_values(fields)
             if not values:
@@ -285,8 +288,17 @@ def handle(db, path, method, fields, account, session, now, *, page, e, hidden, 
             if values == tuple(current[k] for k in ("scope", "due", "cents", "terms")):
                 return conflict("Altere pelo menos um campo para enviar uma contraproposta.")
             add_version(db, key, current["version"] + 1, account, values, now)
+            notifications.add(db, counterpart, "counter", "negotiation", key, now)
         else:
+            already = current["hirer_accept" if hirer else "freelancer_accept"] is not None
             accept(db, row, current, account, now)
+            if not already:
+                hired = db.execute("SELECT project FROM hires WHERE negotiation=?", (key,)).fetchone()
+                if hired:
+                    notifications.add(db, counterpart, "agreement", "owner" if hirer else "client",
+                                      hired["project"], now)
+                else:
+                    notifications.add(db, counterpart, "negotiation_accept", "negotiation", key, now)
         return redirect(base)
 
     if method != "GET" or operation:
