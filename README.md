@@ -47,7 +47,7 @@ Para continuar um projeto criado antes do login, use o mesmo banco SQLite e entr
 
 ### Entregas em homologação
 
-O freelancer pode enviar site HTTPS com referência de versão, vídeo por link ou um anexo privado (PDF, PNG, JPEG ou TXT, até 5 MiB). Os anexos têm cotas de homologação e não passam por antivírus. O contratante recebe notificações no site, pode registrar problemas de acesso, pedir ajustes e aprovar a versão em duas etapas. A aprovação gera um comprovante de revisão, não um recibo de pagamento.
+Por padrão, o freelancer envia um site HTTPS com referência de versão ou um vídeo por link. Anexos e downloads de arquivos históricos só ficam disponíveis ao rodar o servidor local com `--anexos-demo` (PDF, PNG, JPEG ou TXT, até 5 MiB, sem antivírus). O contratante recebe notificações no site, pode registrar problemas de acesso, pedir ajustes e aprovar a versão em duas etapas. A aprovação gera um comprovante de revisão, não um recibo de pagamento.
 
 Use `--contratos-demo` apenas com contas fictícias `@example.com` para testar a minuta e as duas confirmações em separado. Contratos ficam desabilitados por padrão. Veja o [roteiro de segurança](docs/SEGURANCA.md) e a [descrição das notificações e entregas](docs/REVISAO-E-NOTIFICACOES.md).
 
@@ -62,6 +62,10 @@ Consulte [segurança e privacidade](docs/SEGURANCA.md) para ver as condições d
 - O modo SMTP opcional usa TLS desde o início. Configure EC_SMTP_HOST, EC_SMTP_FROM, EC_SMTP_PORT (padrão 465), e EC_SMTP_USER e EC_SMTP_PASSWORD quando exigidos. Use variáveis ou um cofre de segredos, nunca arquivos do repositório. Execute py -3 app.py --smtp-email. O envio foi testado no simulador e com Gmail em uma conta de teste controlada localmente.
 - Para criar uma cópia, execute py -3 backup.py criar entrega-clara.sqlite3 copia.sqlite3. Para restaurar para um arquivo novo, execute py -3 backup.py restaurar copia.sqlite3 restaurado.sqlite3. O comando nunca sobrescreve um arquivo existente.
 - Abra a restauração apontando --db para restaurado.sqlite3. A cópia preserva contas, anúncios, propostas, vínculos, projetos e entregas. Exige novo login e, quando necessário, novo convite. O arquivo não é criptografado e ainda deve ficar em armazenamento com acesso restrito; não envie para o GitHub.
+
+## Beta fechada, fora do computador de testes
+
+Consulte o [roteiro de liberação](docs/LIBERACAO-BETA.md). O ponto de entrada `serve_beta.py` precisa de um proxy HTTPS na mesma máquina, domínio configurado, lista explícita de convidados e SMTP. Anexos e minutas de teste ficam desligados. O servidor local continua separado.
 
 ## Homologação privada com HTTPS
 

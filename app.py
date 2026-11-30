@@ -288,6 +288,8 @@ def is_https_link(value):
 def delivery_link(row, text="Abrir entrega", *, primary=False, base=""):
     style = "button-link" if primary else "file-link"
     if row["file_name"]:
+        if not row["download_allowed"]:
+            return '<p class="muted">Esta versão tem um anexo histórico. Downloads estão desativados neste ambiente.</p>'
         return (f'<a class="{style}" href="{base}/material?v={row["version"]}">Baixar {e(row["file_name"])}</a>'
                 '<p class="muted">Arquivo preservado nesta versão.</p>')
     caption = {"site": "Abrir site", "video": "Assistir ao vídeo"}.get(row["material_kind"], text)
@@ -341,8 +343,12 @@ def history(rows, base):
 
 
 class App:
-    def __init__(self, dbfile, *, clock=time.time, send_code=None, agreement_demo=False):
+    def __init__(self, dbfile, *, clock=time.time, send_code=None, agreement_demo=False,
+                 attachments_demo=False, public_host=None, beta_allowlist=None):
         self.agreement_demo = agreement_demo
+        self.attachments_demo = attachments_demo
+        self.public_host = public_host
+        self.beta_allowlist = beta_allowlist
         self.upload_slots = BoundedSemaphore(2)
         self.dbfile = dbfile
         self.clock = clock
@@ -410,9 +416,10 @@ class App:
         path, method = env["PATH_INFO"], env["REQUEST_METHOD"]
         host = env.get("HTTP_HOST", "").lower()
         scheme = env["wsgi.url_scheme"]
-        if not LOCAL_HOST.fullmatch(host):
+        valid_origin = host == self.public_host and scheme == "https" if self.public_host else LOCAL_HOST.fullmatch(host)
+        if not valid_origin:
             return error("400 Bad Request", "Endereço não permitido",
-                         "Abra o Entrega Clara pelo endereço local indicado no terminal.")
+                         "Abra o Entrega Clara pelo endereço oficial deste ambiente.")
 
         now = int(self.clock())
         guest = GUEST_ROUTE.fullmatch(path)
@@ -433,6 +440,8 @@ class App:
         if session:
             with self.db() as db:
                 account = auth.session_account(db, session, now)
+                if account and self.beta_allowlist is not None and account["email"] not in self.beta_allowlist:
+                    account = None
                 if account:
                     confirmed = bool(db.execute("SELECT 1 FROM confirmed_accounts WHERE account_id=?",
                                                 (account["id"],)).fetchone())
@@ -486,7 +495,10 @@ recebimento, custódia, estorno ou liberação de dinheiro.</p></section>""", se
                 content_type = env.get("CONTENT_TYPE", "")
                 kind = content_type.split(";", 1)[0].lower()
                 multipart = bool(owner_path and owner_path[2] == "entregar" and kind == "multipart/form-data")
-                wide = market_path or (owner_path and owner_path[2] in {"proposta", "alterar-escopo"}) or (
+                if multipart and not self.attachments_demo:
+                    return error("415 Unsupported Media Type", "Anexos desativados",
+                                 "Use um link HTTPS com acesso restrito para entregar o material.")
+                wide = market_path or (owner_path and owner_path[2] in {"entregar", "proposta", "alterar-escopo"}) or (
                     client_path and client_path[2] == "alterar-escopo")
                 contract_form = (owner_path or client_path) and (owner_path or client_path)[2] == "contrato-publicar"
                 limit = delivery_files.MAX_BODY_BYTES if multipart else 150_000 if contract_form else 80_000 if wide else 16_000
@@ -537,6 +549,8 @@ recebimento, custódia, estorno ou liberação de dinheiro.</p></section>""", se
             with self.db() as db:
                 db.execute("BEGIN IMMEDIATE")
                 record = db.execute("SELECT id,email FROM accounts WHERE email=?", (email,)).fetchone()
+                if self.beta_allowlist is not None and email not in self.beta_allowlist:
+                    record = None
                 if path.endswith("/codigo"):
                     if record:
                         try:
@@ -563,6 +577,12 @@ recebimento, custódia, estorno ou liberação de dinheiro.</p></section>""", se
             if not email or not (12 <= len(password) <= 128):
                 return respond("400 Bad Request", self.account_view(
                     path, form_token, "Confira o e-mail e use uma senha de 12 a 128 caracteres."))
+            if self.beta_allowlist is not None and email not in self.beta_allowlist:
+                if path == "/cadastro":
+                    return respond("403 Forbidden", self.account_view(
+                        path, form_token, "O cadastro da beta está disponível apenas para convidados."))
+                return respond("401 Unauthorized", self.account_view(
+                    path, form_token, "E-mail ou senha incorretos."))
             with self.db() as db:
                 if path == "/cadastro":
                     profile = identity.profile_values(fields)
@@ -769,6 +789,8 @@ recebimento, custódia, estorno ou liberação de dinheiro.</p></section>""", se
                 return error("400 Bad Request", "Confira os dados do projeto", "Informe o nome do projeto, o nome e o e-mail do cliente.")
             if email == account["email"]:
                 return error("400 Bad Request", "Use o e-mail do cliente", "O freelancer e o cliente precisam ser partes distintas.")
+            if self.beta_allowlist is not None and email not in self.beta_allowlist:
+                return error("403 Forbidden", "Cliente ainda não convidado", "Use um endereço autorizado nesta beta.")
             project_id = token()[:24]
             with self.db() as db:
                 db.execute("""INSERT INTO projects (id,owner,title,client,invite_seed,expires,created,client_email)
@@ -806,7 +828,8 @@ recebimento, custódia, estorno ou liberação de dinheiro.</p></section>""", se
                 distinct = not owner_mail or owner_mail["email"] != project["client_email"]
                 claimable = False
                 if is_guest:
-                    if not project["client_email"] or not distinct or hire:
+                    if not project["client_email"] or not distinct or hire or (
+                            self.beta_allowlist is not None and project["client_email"] not in self.beta_allowlist):
                         return error("404 Not Found", "Link não disponível",
                                      "Peça um novo convite ao responsável.", guest=True)
                     gate_path = f"/revisao/{ident}"
@@ -852,6 +875,8 @@ recebimento, custódia, estorno ou liberação de dinheiro.</p></section>""", se
                         return error("400 Bad Request", "Confira o e-mail do cliente", "Informe um endereço válido.")
                     if email == account["email"]:
                         return error("400 Bad Request", "Use o e-mail do cliente", "O freelancer e o cliente precisam ser partes distintas.")
+                    if self.beta_allowlist is not None and email not in self.beta_allowlist:
+                        return error("403 Forbidden", "Cliente ainda não convidado", "Use um endereço autorizado nesta beta.")
                     if email != project["client_email"]:
                         if holder or recipient_has_history(db, pid):
                             return error("409 Conflict", "Destinatário não pode ser trocado",
@@ -913,6 +938,7 @@ recebimento, custódia, estorno ou liberação de dinheiro.</p></section>""", se
                     LEFT JOIN delivery_approvals a USING(project,version)
                     LEFT JOIN delivery_material m USING(project,version)
                     WHERE d.project=? ORDER BY d.version DESC""", (pid,)).fetchall()
+                rows = [dict(row, download_allowed=self.attachments_demo) for row in rows]
                 current = rows[0] if rows else None
                 issue_open = current and current["access_reported"] is not None and current["access_resolved"] is None
                 area = "revisao" if is_guest else "contratacoes" if is_client else "projetos"
@@ -922,7 +948,7 @@ recebimento, custódia, estorno ou liberação de dinheiro.</p></section>""", se
                     selected = next((r for r in rows if versions == [str(r["version"])]), None)
                     if selected is None:
                         return error("404 Not Found", "Versão não encontrada", "Confira o histórico.", guest=is_guest)
-                    if operation == "material" and selected["file_name"]:
+                    if operation == "material" and selected["file_name"] and self.attachments_demo:
                         item = delivery_files.lookup(db, pid, selected["version"])
                         headers = [h for h in delivery_files.download_headers(item)
                                    if h[0].lower() not in {"content-type", "cache-control", "x-content-type-options", "content-length"}]
@@ -1021,6 +1047,9 @@ recebimento, custódia, estorno ou liberação de dinheiro.</p></section>""", se
                         return error("400 Bad Request", "Confira o material",
                                      "Escolha um tipo, uma referência de até 120 caracteres e uma nota de até 1.000.")
                     if kind == "file":
+                        if not self.attachments_demo:
+                            return error("415 Unsupported Media Type", "Anexos desativados",
+                                         "Use um link HTTPS com acesso restrito para entregar o material.")
                         if not upload or link or video_url:
                             return error("400 Bad Request", "Confira o arquivo", "Selecione um arquivo sem preencher os campos de link.")
                     elif upload or not is_https_link(link) or (
@@ -1343,19 +1372,24 @@ recebimento, custódia, estorno ou liberação de dinheiro.</p></section>""", se
         issue_open = bool(rows and rows[0]["access_reported"] is not None and rows[0]["access_resolved"] is None)
         if state in {"draft", "changes"} or issue_open:
             next_ver = 1 if not rows else rows[0]["version"] + 1
-            hint = "<p>O contratante informou que não consegue abrir o material. Envie um arquivo ou uma nova versão com acesso corrigido.</p>" if issue_open else ""
+            hint = "<p>O contratante informou que não consegue acessar o material. Envie uma nova versão com acesso corrigido.</p>" if issue_open else ""
+            encoding = ' enctype="multipart/form-data"' if self.attachments_demo else ""
+            file_option = '<option value="file">Arquivo</option>' if self.attachments_demo else ""
+            file_field = ('<label>Arquivo (até 5 MiB)<input type="file" name="attachment" '
+                          'accept=".pdf,.png,.jpg,.jpeg,.txt"></label>') if self.attachments_demo else ""
+            file_help = " Se escolher <strong>Arquivo</strong>, deixe os links em branco." if self.attachments_demo else ""
             send = f"""<section class="panel"><p class="eyebrow">Sua vez</p><h2>Enviar versão {next_ver}</h2>{hint}
-<form method="post" action="{submit}" enctype="multipart/form-data">{hidden(session, submit)}
+<form method="post" action="{submit}"{encoding}>{hidden(session, submit)}
 <label>Tipo de entrega<select name="material_kind" required>
 <option value="" selected>Selecione o tipo</option><option value="site">Site</option>
-<option value="video">Vídeo demonstrativo</option><option value="file">Arquivo</option>
+<option value="video">Vídeo demonstrativo</option>{file_option}
 </select></label>
-<p>Para <strong>Site</strong>, preencha o link principal e a versão publicada. Para <strong>Vídeo</strong>, coloque o vídeo no link principal. Se escolher <strong>Arquivo</strong>, deixe os links em branco.</p>
+<p>Para <strong>Site</strong>, preencha o link principal e a versão publicada. Para <strong>Vídeo</strong>, coloque o vídeo no link principal.{file_help}</p>
 {label("Link principal do site ou vídeo","link",1500,placeholder="https://example.com/versao-1",kind="url",optional=True)}
 <label>Versão ou referência da release (obrigatória para Site)
 <input name="release_ref" maxlength="120" placeholder="Ex.: v1.2.0 ou tag de publicação"></label>
 {label("Vídeo complementar (só para Site)","video_url",1500,placeholder="https://example.com/video",kind="url",optional=True)}
-<label>Arquivo (até 5 MiB)<input type="file" name="attachment" accept=".pdf,.png,.jpg,.jpeg,.txt"></label>
+{file_field}
 <small>Confira as permissões no serviço externo. Não inclua senhas no link ou na nota.</small>
 {label("Nota para o cliente","note",1000,optional=True,kind="area")}
 <button>Registrar entrega</button></form></section>"""
@@ -1619,6 +1653,7 @@ def main():
     parser.add_argument("--tls-cert", type=Path, help="Certificado PEM da homologação local")
     parser.add_argument("--tls-key", type=Path, help="Chave PEM da homologação local")
     parser.add_argument("--contratos-demo", action="store_true", help="Habilita contratos para contas fictícias example.com")
+    parser.add_argument("--anexos-demo", action="store_true", help="Habilita anexos apenas para homologação local")
     mail = parser.add_mutually_exclusive_group()
     mail.add_argument("--demo-email", action="store_true", help="Simula e-mail no terminal para endereços de exemplo")
     mail.add_argument("--smtp-email", action="store_true", help="Usa SMTP com TLS e configurações de ambiente")
@@ -1637,7 +1672,8 @@ def main():
         send_code = smtp_sender() if args.smtp_email else review.demo_send if args.demo_email else None
     except ValueError as error:
         parser.error(str(error))
-    with make_local_server(App(args.db, send_code=send_code, agreement_demo=args.contratos_demo), args.port, tls=tls) as server:
+    with make_local_server(App(args.db, send_code=send_code, agreement_demo=args.contratos_demo,
+                               attachments_demo=args.anexos_demo), args.port, tls=tls) as server:
         scheme = "https" if tls else "http"
         print(f"Entrega Clara: {scheme}://127.0.0.1:{server.server_port}/", flush=True)
         try:

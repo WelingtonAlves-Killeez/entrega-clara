@@ -560,6 +560,25 @@ class PortalTests(unittest.TestCase):
             copy_database(self.file, archive)
         self.assertIn("Primeira versão", self.call(self.guest, guest_url)[1])
 
+        # Verify revocation and recovery through the restored portal, not just table contents.
+        with make_local_server(restored_app, 0) as restored_server:
+            thread = Thread(target=restored_server.serve_forever, daemon=True)
+            thread.start()
+            original_base = self.base
+            self.base = f"http://127.0.0.1:{restored_server.server_port}"
+            try:
+                self.assertEqual(self.call(self.owner, owner_url)[0], 404)
+                self.assertEqual(self.call(self.guest, guest_url)[0], 404)
+                returning = self.browser()
+                self.assertEqual(self.login(returning, "freelancer@example.com", DEMO_PASSWORD)[0], 303)
+                _, project, _ = self.call(returning, owner_url)
+                self.assertIn("Primeira versão", project)
+                self.assertIn("Escopo do backup", project)
+            finally:
+                self.base = original_base
+                restored_server.shutdown()
+                thread.join(2)
+
     def test_unconfirmed_company_profile_cannot_enter_work_area(self):
         company = self.browser()
         self.register(company, "equipe@example.com", kind="empresa", name="Marina Teste",
@@ -683,7 +702,38 @@ class PortalTests(unittest.TestCase):
                 self.assertIn("Termos do projeto" if kind == "proposal" else "Primeira versão",
                               self.call(guest, guest_url)[1])
 
+    def test_default_disables_file_forms_and_storage_but_links_still_work(self):
+        from test_delivery_files import form, CONTENT_TYPE
+
+        owner, _, view = self.new_project()
+        route = owner + "/entregar"
+        self.assertNotIn('name="attachment"', view)
+        self.assertNotIn('enctype="multipart/form-data"', view)
+        self.assertEqual(self.call(self.owner, route, raw=form(("attachment", b"Amostra", "nota.txt")),
+                                   headers={"Content-Type": CONTENT_TYPE})[0], 415)
+        self.assertEqual(self.post(self.owner, route, view, material_kind="file")[0], 415)
+        self.assertEqual(self.post(self.owner, route, view, material_kind="site", link="https://example.com/",
+                                   release_ref="v1")[0], 303)
+        self.assertIn("Abrir site", self.call(self.owner, owner)[1])
+
+    def test_default_blocks_download_of_existing_demo_attachment(self):
+        from test_delivery_files import form, CONTENT_TYPE
+
+        self.app.attachments_demo = True
+        owner, review_url, view = self.new_project()
+        route = owner + "/entregar"
+        csrf = re.search(r'name="csrf" value="([a-f0-9]+)"', view.split(f'action="{route}"',1)[1])[1]
+        upload = form(("csrf", csrf.encode(), None), ("attachment", b"Amostra", "nota.txt"))
+        self.assertEqual(self.call(self.owner, route, raw=upload, headers={"Content-Type": CONTENT_TYPE})[0], 303)
+        self.verify_guest(self.guest, review_url)
+        self.assertEqual(self.call(self.guest, review_url + "/material?v=1")[0], 200)
+        self.app.attachments_demo = False
+        self.assertIn("anexo histórico", self.call(self.guest, review_url)[1])
+        self.assertEqual(self.call(self.guest, review_url + "/material?v=1")[0], 404)
+        self.assertEqual(self.call(self.owner, owner + "/material?v=1")[0], 404)
+
     def test_multipart_requires_verified_owner_and_rejects_when_quota_is_full(self):
+        self.app.attachments_demo = True
         from unittest.mock import patch
         import delivery_files
         from test_delivery_files import form, CONTENT_TYPE
@@ -744,6 +794,7 @@ class PortalTests(unittest.TestCase):
         return self.post(browser, url + "/aceitar", view, version=version)
 
     def test_website_and_demo_video_record_release_on_the_approved_version(self):
+        self.app.attachments_demo = True
         project, review_url, form = self.new_project()
         action = project + "/entregar"
         self.assertIn('name="material_kind"', form)
@@ -784,6 +835,7 @@ class PortalTests(unittest.TestCase):
         self.assertIn("Assistir ao vídeo", self.call(self.owner, video_project)[1])
 
     def test_inbox_and_review_material_from_notification(self):
+        self.app.attachments_demo = True
         import hashlib
         hirer, observer = self.browser(), self.browser()
         self.register(hirer, "contratante-alerta@example.com")

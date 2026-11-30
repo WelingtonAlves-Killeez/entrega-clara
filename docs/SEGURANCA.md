@@ -1,6 +1,6 @@
 # Segurança e privacidade do Entrega Clara
 
-**Decisão atual: não hospedar para uso real.** As verificações usam um banco temporário com dados fictícios. O servidor atual só escuta no endereço local e não é um servidor de produção.
+**Decisão atual: não abrir para uso real.** As verificações usam banco temporário com dados fictícios. A beta fechada tem um ponto de entrada separado, atrás de proxy HTTPS, e ainda precisa ser verificada no host escolhido. Veja o [roteiro de liberação](LIBERACAO-BETA.md).
 
 ## O que verificamos localmente
 
@@ -19,7 +19,7 @@
 - Cada negociação é restrita às duas contas participantes. O sistema confere a versão vigente, impede autoaceite e registra uma única contratação por anúncio em transação. O acesso ao projeto do contratante é separado do acesso do freelancer.
 - Um projeto por convite direto só passa ao painel do cliente depois da confirmação do convite e de uma ação explícita da conta verificada que corresponde ao destinatário. Trocar o link invalida o convite anterior e não remove um vínculo já confirmado. Para outro cliente, crie outro projeto.
 
-- Anexos novos aceitam PDF, PNG, JPEG ou TXT até 5 MiB, somente do proprietário verificado. O limite acumulado é de 25 MiB por projeto, 100 MiB por freelancer e 1 GiB de dados de anexos na instalação. Até duas leituras e validações multipart simultâneas por processo; não é limite do total de conexões. ZIP já armazenado continua acessível às partes autorizadas, sem permitir novos envios desse tipo.
+- Somente quando habilitados explicitamente no servidor local de demonstração, anexos novos aceitam PDF, PNG, JPEG ou TXT até 5 MiB, somente do proprietário verificado. O limite acumulado é de 25 MiB por projeto, 100 MiB por freelancer e 1 GiB de dados de anexos na instalação. Até duas leituras e validações multipart simultâneas por processo; não é limite do total de conexões. ZIP já armazenado só pode ser baixado pelas partes autorizadas nesse modo explícito, sem permitir novos envios desse tipo. Fora desse modo, downloads e novos envios ficam bloqueados.
 - Anexos não são descompactados, interpretados ou executados no servidor. O download força o salvamento; a verificação do formato e o SHA-256 não detectam malware. Links externos não são buscados pela aplicação e ainda exigem cuidado do usuário.
 
 ## O que bloqueia o uso real
