@@ -13,3 +13,11 @@ __pycache__/
 *.p12
 *.db
 *.sqlite
+*.dpapi
+*.sqlite-wal
+*.sqlite-shm
+*.db-wal
+*.db-shm
+*.mp4
+!docs/demos/entrega-clara-freelancer.mp4
+!docs/demos/entrega-clara-contratante.mp4

@@ -2,6 +2,14 @@
 
 Portal local para anunciar trabalhos, negociar propostas privadas e acompanhar entregas. Consulte `docs/ESCOPO.md` e `docs/PLANEJAMENTO.md` antes de ampliar o produto.
 
+
+## Demonstrações em vídeo
+
+- [Freelancer (2min19s)](docs/demos/entrega-clara-freelancer.mp4): proposta, contraproposta, alteração de escopo, envio e histórico.
+- [Contratante (2min31s)](docs/demos/entrega-clara-contratante.mp4): anúncio, negociação, revisão, aprovação e recuperação de acesso.
+
+As gravações usam dados fictícios. Elas mostram recursos da homologação local, inclusive anexos e minuta experimental, **desativados na beta fechada**. Veja [o que pode ser publicado](docs/PUBLICACAO-SEGURA.md).
+
 ## O que já funciona
 
 - Um login com e-mail verificado para contratar e prestar serviços. O cadastro como pessoa física ou empresa não muda permissões. A recuperação de senha encerra sessões anteriores.
