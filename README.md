@@ -1,87 +1,72 @@
-# Entrega Clara
+<h1 align="center">Entrega Clara</h1>
+<p align="center"><strong>Da proposta à aprovação, com um histórico que os dois lados podem consultar.</strong></p>
+<p align="center">Portal de negociação e entregas para freelancers e contratantes.</p>
+<p align="center"><code>Python</code> · <code>SQLite</code> · Interface responsiva · Beta fechada</p>
+<p align="center"><a href="#demonstrações">Ver demonstrações</a> · <a href="#rodar-localmente">Rodar localmente</a> · <a href="#documentação">Ler a documentação</a></p>
 
-Portal local para anunciar trabalhos, negociar propostas privadas e acompanhar entregas. Consulte `docs/ESCOPO.md` e `docs/PLANEJAMENTO.md` antes de ampliar o produto.
+## Demonstrações
 
+| Perfil | O que você vai ver | Vídeo |
+| :--- | :--- | :--- |
+| **Freelancer** | Enviar proposta, negociar escopo, registrar uma entrega e consultar o histórico. | [▶ Assistir: Freelancer · 2min19s](docs/demos/entrega-clara-freelancer.mp4) |
+| **Contratante** | Publicar anúncio, negociar, pedir revisão, aprovar a entrega e recuperar o acesso. | [▶ Assistir: Contratante · 2min31s](docs/demos/entrega-clara-contratante.mp4) |
 
-## Demonstrações em vídeo
+> As gravações usam dados fictícios. Anexos e minutas experimentais aparecem nas demonstrações locais, mas ficam desativados na beta fechada. Veja o [guia de publicação segura](docs/PUBLICACAO-SEGURA.md).
 
-- [Freelancer (2min19s)](docs/demos/entrega-clara-freelancer.mp4): proposta, contraproposta, alteração de escopo, envio e histórico.
-- [Contratante (2min31s)](docs/demos/entrega-clara-contratante.mp4): anúncio, negociação, revisão, aprovação e recuperação de acesso.
+## Como funciona
 
-As gravações usam dados fictícios. Elas mostram recursos da homologação local, inclusive anexos e minuta experimental, **desativados na beta fechada**. Veja [o que pode ser publicado](docs/PUBLICACAO-SEGURA.md).
+1. **Publicar ou convidar.** O contratante publica no feed de oportunidades. Para um trabalho que já está combinado, o freelancer pode convidar o cliente diretamente.
+2. **Negociar em privado.** Cada proposta tem seu próprio histórico. As partes negociam escopo, prazo e valor e precisam aceitar a mesma versão. O aceite cria um único projeto.
+3. **Entregar por versão.** O freelancer registra o link HTTPS do site ou do vídeo. O contratante recebe uma notificação e pode reportar problema de acesso, pedir ajuste ou aprovar a versão em duas etapas.
+4. **Consultar o histórico.** A decisão fica ligada à versão revisada. O comprovante registra a aprovação; não é recibo de pagamento nem assinatura de contrato.
 
-## O que já funciona
+Uma conta com e-mail verificado pode usar os modos **Contratante** e **Freelancer**. A interface tem tema claro e escuro. O convite de revisão sem cadastro vence em sete dias e exige um código no mesmo navegador que o solicitou.
 
-- Um login com e-mail verificado para contratar e prestar serviços. O cadastro como pessoa física ou empresa não muda permissões. A recuperação de senha encerra sessões anteriores.
-- Painéis de Contratante e Freelancer com seleção no topo para quem usa os dois modos. O tema claro ou escuro também pode ser alternado no topo.
-- Feed de oportunidades abertas e painel de propostas enviadas e recebidas. Cada candidatura tem histórico privado; o aceite da mesma versão pelas duas partes cria um único projeto e encerra o anúncio.
-- Rascunho privado de proposta com escopo, prazo, valor e condições de revisão. O responsável pode compartilhar uma versão com o cliente verificado. Cada versão exige aceite separado das duas partes; isso ainda não é assinatura de contrato.
-- Painel do freelancer com estado de cada projeto e histórico de entregas.
-- Portal do cliente com a versão mais recente em destaque e decisões registradas por versão.
-- Convite direto sem cadastro, válido por sete dias e protegido por código. Se o destinatário entrar com a conta verificada do mesmo e-mail, pode vincular o projeto a Minhas contratações.
+## Rodar localmente
 
-## Rodar no Windows
+Com Python 3 instalado, abra esta versão do projeto e execute no PowerShell:
 
-Na pasta do projeto, execute `py -3 app.py` e abra http://127.0.0.1:8063 no navegador. O protótipo usa apenas a biblioteca padrão do Python e cria o banco SQLite automaticamente. Para parar, use Ctrl+C no terminal.
+```powershell
+py -3 app.py --demo-email --db entrega-clara-demo.sqlite3
+```
 
-## Roteiro de demo
+Acesse [127.0.0.1:8063](http://127.0.0.1:8063). O SQLite é criado automaticamente. No modo de demonstração, os códigos de e-mail aparecem no terminal e nenhum e-mail é enviado. Use endereços fictícios com o domínio `example.com`. Para parar, pressione **Ctrl+C**.
 
-Para testar sem mexer no seu banco principal, rode `py -3 app.py --demo-email --db entrega-clara-demo.sqlite3` (simulação sem envio externo).
+**Experimente os dois perfis:** em dois perfis de navegador, cadastre um contratante e um freelancer. Publique um anúncio, envie uma proposta e aceite a mesma versão nas duas contas. Depois envie uma primeira entrega, peça um ajuste e aprove a segunda versão. O [roteiro do piloto](docs/ROTEIRO-PILOTO.md) detalha esse fluxo e o teste de convite direto.
 
-**Da oportunidade à entrega:** em dois perfis de navegador, crie duas contas de exemplo. Uma publica em **Oportunidades**; a outra envia uma proposta. Em **Negociações**, aceite a mesma versão em ambas as contas. O projeto aparece em **Meus projetos** para quem entrega e em **Minhas contratações** para quem revisa. O [roteiro do piloto](docs/ROTEIRO-PILOTO.md) detalha o teste.
+## Arquitetura e testes
 
-**Convite direto:**
+| Parte | Responsabilidade |
+| :--- | :--- |
+| [app.py](app.py) e [style.css](style.css) | Rotas HTTP, persistência SQLite e interface responsiva. |
+| [auth.py](auth.py) e [invites.py](invites.py) | Contas, sessões revogáveis e links de revisão assinados. |
+| [marketplace.py](marketplace.py) | Feed, negociação por versões e criação do projeto após o aceite. |
+| [review.py](review.py) e [notifications.py](notifications.py) | Controle de acesso à revisão e avisos sobre entregas. |
+| [backup.py](backup.py) e [serve_beta.py](serve_beta.py) | Backup/restauração e ponto de entrada da beta fechada. |
 
-1. Clique em **Criar conta**, use um e-mail fictício (como freelancer@example.com), escolha o perfil e uma senha de pelo menos 12 caracteres. Em Minha conta, solicite e confirme o código que aparece no terminal.
-2. Crie o projeto **Site do Ateliê Sol** para o cliente fictício **Ateliê Sol**, com o e-mail cliente@example.com.
-3. Envie a versão 1 usando `https://example.com/` como link fictício.
-4. Abra o convite, solicite o código e consulte a caixa fictícia no terminal. Digite o código no mesmo navegador e peça um ajuste. Volte ao projeto e atualize a página.
-5. Registre a versão 2 e aprove pelo mesmo link depois de atualizar a visão do cliente.
-6. Confira que o histórico mantém as duas decisões em suas versões.
+```powershell
+py -3 -m unittest discover -v
+```
 
-## Projetos da versão anterior
+A suíte usa banco temporário para cobrir os fluxos locais, incluindo revisão, aprovação e expiração de convites. Consulte o [guia de validação](docs/GUIA-VALIDACAO.md) para os testes manuais.
 
-Para continuar um projeto criado antes do login, use o mesmo banco SQLite e entre pela mesma origem e pelo navegador que criou o projeto. Clique em **Importar projetos deste navegador** no painel. A importação troca o dono dos projetos para a sua conta sem apagar versões nem respostas. Na migração para os convites assinados, os links antigos expiram. Abra o projeto e clique em **Trocar link** para gerar outro, sem perder o histórico. Projetos antigos sem destinatário ficam bloqueados para o cliente até o freelancer cadastrar seu e-mail e gerar o novo convite. Sem o cookie antigo, a importação não aparece; os registros continuam no banco.
+## Documentação
 
-## Como o projeto foi montado
+| Quero entender… | Onde começar |
+| :--- | :--- |
+| Produto e decisões de escopo | [Escopo](docs/ESCOPO.md) · [Planejamento](docs/PLANEJAMENTO.md) · [Status](docs/STATUS.md) |
+| Entregas e revisão | [Fluxo e notificações](docs/REVISAO-E-NOTIFICACOES.md) · [Roteiro do piloto](docs/ROTEIRO-PILOTO.md) |
+| Segurança e privacidade | [Controles e limites](docs/SEGURANCA.md) · [Publicação segura](docs/PUBLICACAO-SEGURA.md) |
+| Operação da beta | [Liberação](docs/LIBERACAO-BETA.md) · [Hospedagem](docs/HOSPEDAGEM-BETA.md) · [Homologação privada](docs/HOMOLOGACAO-PRIVADA.md) |
 
-- `app.py`: rotas HTTP, regras de revisão e armazenamento em SQLite.
-- `auth.py`: contas, senhas com hash e sal, sessões revogáveis e limite de tentativas por e-mail.
-- `marketplace.py`: feed, versões de propostas, aceites e criação do projeto em uma transação.
-- `invites.py`: assinatura dos links de revisão com chave separada do SQLite.
-- `review.py`: verificação do cliente, validade do código e controle do acesso à revisão.
-- `style.css`: interface responsiva, sem dependências de frontend.
-- `test_portal.py`: testes por HTTP com banco temporário, incluindo o fluxo de aprovação e a expiração de links.
+<details>
+<summary>Operação: e-mail, backup e dados de versões anteriores</summary>
 
-### Entregas em homologação
+- **E-mail real:** configure `EC_SMTP_HOST`, `EC_SMTP_FROM`, `EC_SMTP_PORT` (padrão 465) e, quando exigidos, `EC_SMTP_USER` e `EC_SMTP_PASSWORD`. Execute `py -3 app.py --smtp-email`. Guarde os segredos fora do repositório e valide com uma caixa de teste controlada.
+- **Backup e restauração:** `py -3 backup.py criar entrega-clara.sqlite3 copia.sqlite3` e `py -3 backup.py restaurar copia.sqlite3 restaurado.sqlite3`. Nenhum arquivo existente é sobrescrito. Abra a restauração com `--db restaurado.sqlite3`. A cópia não é criptografada; mantenha-a com acesso restrito e fora do GitHub. A restauração exige novo login e pode exigir novos convites.
+- **Projetos anteriores ao login:** use o mesmo banco, origem e navegador e selecione **Importar projetos deste navegador**. Versões e respostas são mantidas. Links antigos precisam ser trocados; para projetos sem destinatário, cadastre o e-mail antes de gerar o convite. Sem o cookie antigo, os registros seguem no banco, mas a opção de importação não aparece.
+- **Recursos experimentais:** teste `--anexos-demo` e `--contratos-demo` apenas em ambiente local com dados fictícios. Anexos de demonstração aceitam PDF, PNG, JPEG ou TXT de até 5 MiB e não passam por antivírus. Para HTTPS e validação de certificados de teste, siga a [homologação privada](docs/HOMOLOGACAO-PRIVADA.md).
 
-Por padrão, o freelancer envia um site HTTPS com referência de versão ou um vídeo por link. Anexos e downloads de arquivos históricos só ficam disponíveis ao rodar o servidor local com `--anexos-demo` (PDF, PNG, JPEG ou TXT, até 5 MiB, sem antivírus). O contratante recebe notificações no site, pode registrar problemas de acesso, pedir ajustes e aprovar a versão em duas etapas. A aprovação gera um comprovante de revisão, não um recibo de pagamento.
+</details>
 
-Use `--contratos-demo` apenas com contas fictícias `@example.com` para testar a minuta e as duas confirmações em separado. Contratos ficam desabilitados por padrão. Veja o [roteiro de segurança](docs/SEGURANCA.md) e a [descrição das notificações e entregas](docs/REVISAO-E-NOTIFICACOES.md).
-
-## Testes
-
-`py -3 -m unittest discover -v`
-
-Consulte [segurança e privacidade](docs/SEGURANCA.md) para ver as condições de liberação.
-
-## E-mail e backup
-
-- O modo SMTP opcional usa TLS desde o início. Configure EC_SMTP_HOST, EC_SMTP_FROM, EC_SMTP_PORT (padrão 465), e EC_SMTP_USER e EC_SMTP_PASSWORD quando exigidos. Use variáveis ou um cofre de segredos, nunca arquivos do repositório. Execute py -3 app.py --smtp-email. O envio foi testado no simulador e com Gmail em uma conta de teste controlada localmente.
-- Para criar uma cópia, execute py -3 backup.py criar entrega-clara.sqlite3 copia.sqlite3. Para restaurar para um arquivo novo, execute py -3 backup.py restaurar copia.sqlite3 restaurado.sqlite3. O comando nunca sobrescreve um arquivo existente.
-- Abra a restauração apontando --db para restaurado.sqlite3. A cópia preserva contas, anúncios, propostas, vínculos, projetos e entregas. Exige novo login e, quando necessário, novo convite. O arquivo não é criptografado e ainda deve ficar em armazenamento com acesso restrito; não envie para o GitHub.
-
-## Beta fechada, fora do computador de testes
-
-Consulte o [roteiro de liberação](docs/LIBERACAO-BETA.md). O ponto de entrada `serve_beta.py` precisa de um proxy HTTPS na mesma máquina, domínio configurado, lista explícita de convidados e SMTP. Anexos e minutas de teste ficam desligados. O servidor local continua separado.
-
-## Homologação privada com HTTPS
-
-- Para rodar apenas neste computador, forneça um par PEM de teste: py -3 app.py --tls-cert cert.pem --tls-key key.pem --demo-email. O certificado deve identificar 127.0.0.1. O servidor continua escutando só no endereço local.
-- Para repetir os testes via HTTPS, aponte EC_TEST_TLS_CERT e EC_TEST_TLS_KEY para esse par antes de rodar py -3 -m unittest discover -q. O cliente de teste valida o certificado explicitamente, sem instalar um certificado no Windows nem desativar a validação TLS.
-- Não guarde chave privada nem banco no repositório. O servidor de desenvolvimento não substitui a hospedagem de produção.
-- Para validar e-mail real, configure o remetente antes e use uma caixa de teste que você controla. Teste confirmação de conta, código de revisão e recuperação de senha; verifique também destino, validade, bloqueio de reuso e encerramento de sessões antigas.
-
-## Limites do protótipo
-
-Servidor só em loopback. A confirmação de e-mail e a recuperação funcionam em modo local simulado. HTTPS pode ser habilitado para homologação local. Ainda não há hospedagem de produção nem backups automáticos. O cliente revisa sem cadastro, mas precisa verificar o código no navegador que o solicitou. Qualquer ambiente hospedado ainda precisa de sua própria configuração de e-mail e verificação de entrega. Use somente dados fictícios. O servidor não acessa links de entrega; eles só são abertos pelo navegador quando alguém clica.
+> **Status:** o servidor de desenvolvimento é local. Uma beta hospedada precisa de proxy HTTPS, domínio, lista de convidados e SMTP próprios. Este repositório não comprova hospedagem pública, backups automáticos nem processamento de pagamentos. Não inclua bancos, chaves, credenciais ou informações reais em uma demonstração pública.
